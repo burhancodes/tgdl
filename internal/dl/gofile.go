@@ -30,7 +30,6 @@ var (
 	fileQueryRE  = regexp.MustCompile(`(?i)[?&]file=`)
 )
 
-// StripGofilePrefix removes any of the gofile:/gf:/gf2tg:/gfdl: schemes.
 func StripGofilePrefix(s string) string {
 	s = strings.TrimSpace(s)
 	for _, p := range gofilePrefixes {
@@ -56,7 +55,6 @@ func isBypassHost(host, bypass string) bool {
 	return host == bypass || strings.HasSuffix(host, "."+bypass)
 }
 
-// IsGofileURL reports whether the URL is a GoFile share or bypass link.
 func IsGofileURL(cfg *config.Config, raw string) bool {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -78,7 +76,6 @@ func IsGofileURL(cfg *config.Config, raw string) bool {
 	return isBypassHost(host, cfg.GofileBypassHost) || (host != "" && hostAllowed(host))
 }
 
-// ExtractGofileInfo returns (contentID, trailingPath) for a share URL.
 func ExtractGofileInfo(cfg *config.Config, raw string) (string, string, bool) {
 	clean := StripGofilePrefix(raw)
 	if clean == "" {
@@ -138,7 +135,6 @@ func ExtractGofileInfo(cfg *config.Config, raw string) (string, string, bool) {
 	return "", "", false
 }
 
-// GofileBypassURL rewrites a share link to the bypass streaming host.
 func GofileBypassURL(cfg *config.Config, raw string) string {
 	cid, trailing, ok := ExtractGofileInfo(cfg, raw)
 	if !ok {
@@ -215,14 +211,10 @@ func parseGofileItems(cfg *config.Config, contents string) []item {
 	return items
 }
 
-// DownloadGofile downloads GoFile links through the bypass host.
 func DownloadGofile(ctx context.Context, cfg *config.Config, dest, contents string, progress ProgressFunc) ([]string, error) {
 	items := parseGofileItems(cfg, contents)
 	if len(items) == 0 {
 		return nil, errors.New("no valid GoFile URLs provided for download")
-	}
-	if len(items) > 1 {
-		sort.SliceStable(items, func(i, j int) bool { return fsutil.NaturalPathLess(itemKey(items[i]), itemKey(items[j])) })
 	}
 	d := NewDirect(cfg, progress)
 	files, err := d.DownloadItems(ctx, dest, items)

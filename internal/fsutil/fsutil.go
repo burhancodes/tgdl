@@ -128,7 +128,7 @@ type FileInfo struct {
 	ModTime time.Time
 }
 
-func NaturalLess(a, b string) bool {
+func NaturalCompare(a, b string) int {
 	a, b = strings.ToLower(a), strings.ToLower(b)
 	i, j := 0, 0
 	for i < len(a) && j < len(b) {
@@ -143,23 +143,45 @@ func NaturalLess(a, b string) bool {
 			}
 			na, nb := strings.TrimLeft(a[si:i], "0"), strings.TrimLeft(b[sj:j], "0")
 			if len(na) != len(nb) {
-				return len(na) < len(nb)
+				if len(na) < len(nb) {
+					return -1
+				}
+				return 1
 			}
 			if na != nb {
-				return na < nb
+				if na < nb {
+					return -1
+				}
+				return 1
 			}
 			if (i - si) != (j - sj) {
-				return (i - si) > (j - sj)
+				if (i - si) > (j - sj) {
+					return -1
+				}
+				return 1
 			}
 			continue
 		}
 		if a[i] != b[j] {
-			return a[i] < b[j]
+			if a[i] < b[j] {
+				return -1
+			}
+			return 1
 		}
 		i++
 		j++
 	}
-	return len(a)-i < len(b)-j
+	if len(a)-i < len(b)-j {
+		return -1
+	}
+	if len(a)-i > len(b)-j {
+		return 1
+	}
+	return 0
+}
+
+func NaturalLess(a, b string) bool {
+	return NaturalCompare(a, b) < 0
 }
 
 func isDigit(c byte) bool { return c >= '0' && c <= '9' }
@@ -302,10 +324,9 @@ func NaturalPathLess(a, b string) bool {
 	pa := strings.Split(filepath.ToSlash(a), "/")
 	pb := strings.Split(filepath.ToSlash(b), "/")
 	for i := 0; i < len(pa) && i < len(pb); i++ {
-		if pa[i] == pb[i] {
-			continue
+		if c := NaturalCompare(pa[i], pb[i]); c != 0 {
+			return c < 0
 		}
-		return NaturalLess(pa[i], pb[i])
 	}
 	return len(pa) < len(pb)
 }
@@ -355,7 +376,7 @@ func SortNaturalFileInfo(infos []FileInfo) {
 var (
 	ignoredNames = map[string]bool{".ds_store": true, "thumbs.db": true, "desktop.ini": true}
 	ignoredDirs  = map[string]bool{"__macosx": true, ".git": true, ".svn": true, ".hg": true, "$recycle.bin": true}
-	ignoredExts  = map[string]bool{".part": true, ".crdownload": true, ".torrent": true}
+	ignoredExts  = map[string]bool{".part": true, ".crdownload": true, ".torrent": true, ".aria2": true}
 )
 
 func ShouldIgnoreName(base string) bool {

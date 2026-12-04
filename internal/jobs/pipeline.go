@@ -27,13 +27,7 @@ import (
 const (
 	promptTimeout   = 15 * time.Second
 	passwordTimeout = 5 * time.Minute
-	stableFor       = 3 * time.Second
 )
-
-type seen struct {
-	size int64
-	at   time.Time
-}
 
 func (m *Manager) uploadStage(st *State) {
 	defer st.finishUpload()
@@ -78,69 +72,19 @@ func (m *Manager) uploadStage(st *State) {
 			continue
 		}
 		pollInterval = 1500 * time.Millisecond
-		if groups := groupSplitParts(st, files); len(groups) > 0 {
-			for _, g := range groups {
-				m.uploadSplitGroup(st, g)
-			}
-			continue
-		}
-		for _, f := range files {
+		for _, unit := range planUploadUnits(st, files) {
 			if st.ctx.Err() != nil {
 				return
 			}
-			m.processFile(st, st.Dest, f, false)
-		}
-	}
-}
-
-func readyFiles(st *State, track map[string]seen, done bool) []string {
-	var out []string
-	for _, fi := range fsutil.ListUploadableWithInfo(st.Dest) {
-		f := fi.Path
-		rel, _ := filepath.Rel(st.Dest, f)
-		if !st.isPending(rel) {
-			continue
-		}
-		if !done && !st.isRenameState() {
-			prev, ok := track[f]
-			now := time.Now()
-			if !ok || prev.size != fi.Size {
-				track[f] = seen{fi.Size, now}
+			if unit.IsGroup {
+				m.uploadSplitGroup(st, unit.Files)
 				continue
 			}
-			if now.Sub(prev.at) < stableFor || now.Sub(fi.ModTime) < stableFor {
-				continue
+			if m.processFile(st, st.Dest, unit.Files[0], false) {
+				break
 			}
 		}
-		out = append(out, f)
 	}
-	return out
-}
-
-func groupSplitParts(st *State, files []string) [][]string {
-	byKey := map[string][]string{}
-	var order []string
-	for _, f := range files {
-		rel, _ := filepath.Rel(st.Dest, f)
-		if !st.isSplitPart(rel, filepath.Base(f)) {
-			continue
-		}
-		key, ok := SplitGroupKey(filepath.Base(f))
-		if !ok {
-			continue
-		}
-		if _, seen := byKey[key]; !seen {
-			order = append(order, key)
-		}
-		byKey[key] = append(byKey[key], f)
-	}
-	var out [][]string
-	for _, k := range order {
-		if len(byKey[k]) > 1 {
-			out = append(out, byKey[k])
-		}
-	}
-	return out
 }
 
 func (m *Manager) uploadSplitGroup(st *State, files []string) {
@@ -225,7 +169,7 @@ func (m *Manager) pace(st *State) {
 	_ = pacing.RandomDelay(st.ctx, c.TGUploadDelayMin, c.TGUploadDelayMax, mult)
 }
 
-func (m *Manager) processFile(st *State, root, f string, nested bool) {
+func (m *Manager) processFile(st *State, root, f string, nested bool) bool {
 	job := st.Job()
 	args := st.Args()
 	name := filepath.Base(f)
@@ -235,10 +179,10 @@ func (m *Manager) processFile(st *State, root, f string, nested bool) {
 		key = "extract/" + rel
 	}
 	if !st.isPending(key) {
-		return
+		return false
 	}
 	if _, err := os.Stat(f); err != nil {
-		return
+		return false
 	}
 	f = fsutil.EnsureExtension(f)
 	name = filepath.Base(f)
@@ -249,15 +193,14 @@ func (m *Manager) processFile(st *State, root, f string, nested bool) {
 		if isArchive {
 			skipUpload := m.handleArchive(st, f, rel, key, args.Unzip)
 			if st.ctx.Err() != nil {
-				return
+				return false
 			}
 			if skipUpload {
-				return
+				return false
 			}
 		} else if args.Unzip {
 			if si := archive.SplitArchiveInfo(name); si != nil && si.Part > 1 {
-
-				return
+				return false
 			}
 		}
 	}
@@ -288,7 +231,7 @@ func (m *Manager) processFile(st *State, root, f string, nested bool) {
 		case len(parts) == 0:
 			st.addSkip(name, "exceeds upload limit")
 			st.markFailed(key)
-			return
+			return false
 		case len(parts) > 1 || parts[0] != f:
 			for _, p := range parts {
 				pr, _ := filepath.Rel(root, p)
@@ -302,12 +245,13 @@ func (m *Manager) processFile(st *State, root, f string, nested bool) {
 			if nested {
 				for _, p := range parts {
 					if st.ctx.Err() != nil {
-						return
+						return false
 					}
 					m.processFile(st, root, p, true)
 				}
+				return false
 			}
-			return
+			return true
 		}
 	}
 
@@ -336,18 +280,18 @@ func (m *Manager) processFile(st *State, root, f string, nested bool) {
 			if !args.UploadTG {
 				sent, skipped := st.counts()
 				_ = m.d.Store.UpdateProgress(context.Background(), job.ID, store2(sent, skipped))
-				return
+				return false
 			}
 		}
 
 		if !args.UploadTG {
 			m.afterUpload(st, f, key)
-			return
+			return false
 		}
 	}
 
 	if err := m.ulSem.Acquire(st.ctx, 1); err != nil {
-		return
+		return false
 	}
 	fn := st.FileName(f)
 	st.beginUpload(key, fn.Display)
@@ -358,7 +302,7 @@ func (m *Manager) processFile(st *State, root, f string, nested bool) {
 	st.setAsDoc(asDoc)
 	if err != nil {
 		if st.ctx.Err() != nil {
-			return
+			return false
 		}
 		slog.Error("upload failed", "job", job.ID, "file", name, "err", err)
 		reason := "error: " + err.Error()
@@ -368,10 +312,11 @@ func (m *Manager) processFile(st *State, root, f string, nested bool) {
 		st.addSkip(name, reason)
 		st.markFailed(key)
 		m.pace(st)
-		return
+		return false
 	}
 	m.afterUpload(st, f, key)
 	m.pace(st)
+	return false
 }
 
 func (m *Manager) handleArchive(st *State, f, rel, key string, unzipJob bool) (skipUpload bool) {

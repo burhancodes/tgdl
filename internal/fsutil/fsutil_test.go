@@ -192,3 +192,128 @@ func TestNaturalSort_DifferentialAgainstNaturalLess(t *testing.T) {
 		}
 	}
 }
+
+func refTokenize(s string) []string {
+	s = strings.ToLower(s)
+	var toks []string
+	for i := 0; i < len(s); {
+		if s[i] >= '0' && s[i] <= '9' {
+			j := i
+			for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+				j++
+			}
+			toks = append(toks, s[i:j])
+			i = j
+			continue
+		}
+		toks = append(toks, s[i:i+1])
+		i++
+	}
+	return toks
+}
+
+func refCompareSegment(a, b string) int {
+	ta := refTokenize(a)
+	tb := refTokenize(b)
+	for i := 0; i < len(ta) && i < len(tb); i++ {
+		xa, xb := ta[i], tb[i]
+		da := len(xa) > 0 && xa[0] >= '0' && xa[0] <= '9'
+		db := len(xb) > 0 && xb[0] >= '0' && xb[0] <= '9'
+		if da && db {
+			na := strings.TrimLeft(xa, "0")
+			nb := strings.TrimLeft(xb, "0")
+			if len(na) != len(nb) {
+				if len(na) < len(nb) {
+					return -1
+				}
+				return 1
+			}
+			if na != nb {
+				if na < nb {
+					return -1
+				}
+				return 1
+			}
+			if len(xa) != len(xb) {
+				if len(xa) > len(xb) {
+					return -1
+				}
+				return 1
+			}
+			continue
+		}
+		if xa != xb {
+			if xa < xb {
+				return -1
+			}
+			return 1
+		}
+	}
+	if len(ta) < len(tb) {
+		return -1
+	}
+	if len(ta) > len(tb) {
+		return 1
+	}
+	return 0
+}
+
+func refNaturalPathLess(a, b string) bool {
+	pa := strings.Split(filepath.ToSlash(a), "/")
+	pb := strings.Split(filepath.ToSlash(b), "/")
+	for i := 0; i < len(pa) && i < len(pb); i++ {
+		if c := refCompareSegment(pa[i], pb[i]); c != 0 {
+			return c < 0
+		}
+	}
+	return len(pa) < len(pb)
+}
+
+func TestNaturalSort_EquivalenceWithReference(t *testing.T) {
+	if !NaturalPathLess("Dir/a.txt", "dir/b.txt") || NaturalPathLess("dir/b.txt", "Dir/a.txt") {
+		t.Fatalf("NaturalPathLess failed strict weak ordering on mixed-case equal directory components")
+	}
+
+	dirs := []string{"", "Dir", "dir", "sub1", "sub01", "sub10", "a/b", "A/b"}
+	bases := []string{"file", "File", "img", "0", "00", "000", "item_01", "item_1", "item_001", "ep123456789012345678901234567890"}
+	seps := []string{"", "_", "-", ".", " "}
+	nums := []string{"", "0", "00", "1", "01", "001", "2", "10", "010", "100", "999999999999999999999999999999"}
+	exts := []string{"", ".txt", ".jpg", ".mp4", ".001"}
+
+	r := rand.New(rand.NewSource(12345))
+	const total = 1500
+	paths := make([]string, total)
+	for i := 0; i < total; i++ {
+		d := dirs[r.Intn(len(dirs))]
+		b := bases[r.Intn(len(bases))]
+		s := seps[r.Intn(len(seps))]
+		n := nums[r.Intn(len(nums))]
+		e := exts[r.Intn(len(exts))]
+		name := b + s + n + e
+		if d != "" {
+			paths[i] = d + "/" + name
+		} else {
+			paths[i] = name
+		}
+	}
+
+	listSort := append([]string(nil), paths...)
+	listPathLess := append([]string(nil), paths...)
+	listRef := append([]string(nil), paths...)
+	infos := make([]FileInfo, total)
+	for i, p := range paths {
+		infos[i] = FileInfo{Path: p}
+	}
+
+	SortNatural(listSort)
+	SortNaturalFileInfo(infos)
+	sort.SliceStable(listPathLess, func(i, j int) bool { return NaturalPathLess(listPathLess[i], listPathLess[j]) })
+	sort.SliceStable(listRef, func(i, j int) bool { return refNaturalPathLess(listRef[i], listRef[j]) })
+
+	for i := 0; i < total; i++ {
+		if listSort[i] != listRef[i] || listPathLess[i] != listRef[i] || infos[i].Path != listRef[i] {
+			t.Fatalf("mismatch at %d: SortNatural=%q NaturalPathLess=%q SortNaturalFileInfo=%q ref=%q",
+				i, listSort[i], listPathLess[i], infos[i].Path, listRef[i])
+		}
+	}
+}

@@ -51,10 +51,10 @@ func TestIsDirectURL(t *testing.T) {
 	}
 }
 
-func TestParseURLsSorted(t *testing.T) {
+func TestParseURLsPreservesOrder(t *testing.T) {
 	got := ParseURLs(`["https://x/img10.jpg","https://x/img2.jpg"]`)
-	if len(got) != 2 || got[0] != "https://x/img2.jpg" {
-		t.Errorf("expected natural order, got %v", got)
+	if len(got) != 2 || got[0] != "https://x/img10.jpg" || got[1] != "https://x/img2.jpg" {
+		t.Errorf("expected preserved user order, got %v", got)
 	}
 }
 

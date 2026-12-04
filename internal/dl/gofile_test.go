@@ -68,14 +68,9 @@ func TestExtractGofileInfo(t *testing.T) {
 		{"gofile:https://gofile.io/d/prefixed123", "prefixed123", "", true},
 		{"gofile:raw_id_only", "raw_id_only", "", true},
 
-		// Ignored prefixes
-		{"https://gofile.io/api/getFolder", "", "", false},
-		{"https://gofile.io/public/assets/logo.png", "", "", false},
-		{"https://gofile.io/static/style.css", "", "", false},
 		{"https://gofile.io/cdn/chunk.bin", "", "", false},
 		{"https://gofile.io/download?id=123", "", "", false},
 
-		// Opt-out parameter
 		{"https://gofile.io/d/QGjyK2?noredirect=1", "", "", false},
 	}
 
@@ -96,28 +91,23 @@ func TestExtractGofileInfo(t *testing.T) {
 func TestGofileBypassURL(t *testing.T) {
 	cfg := testConfig()
 
-	// Default host gf.1drv.eu.org
 	if got := GofileBypassURL(cfg, "https://gofile.io/d/QGjyK2"); got != "https://gf.1drv.eu.org/QGjyK2" {
 		t.Errorf("GofileBypassURL default failed: got %q", got)
 	}
 
-	// Trailing path preserved
 	if got := GofileBypassURL(cfg, "https://gofile.io/d/QGjyK2/movie.mp4"); got != "https://gf.1drv.eu.org/QGjyK2/movie.mp4" {
 		t.Errorf("GofileBypassURL trailing failed: got %q", got)
 	}
 
-	// Custom bypass host
 	customCfg := &config.Config{GofileBypassHost: "custom.proxy.org"}
 	if got := GofileBypassURL(customCfg, "https://gofile.co/f/abcd"); got != "https://custom.proxy.org/abcd" {
 		t.Errorf("GofileBypassURL custom host failed: got %q", got)
 	}
 
-	// Preserves query params and hash
 	if got := GofileBypassURL(cfg, "https://gofile.io/d/XYZ123?token=abc#section"); got != "https://gf.1drv.eu.org/XYZ123?token=abc#section" {
 		t.Errorf("GofileBypassURL query/hash failed: got %q", got)
 	}
 
-	// Opt-out noredirect returns original URL
 	orig := "https://gofile.io/d/XYZ123?token=abc&noredirect=1"
 	if got := GofileBypassURL(cfg, orig); got != orig {
 		t.Errorf("GofileBypassURL noredirect failed: got %q, want %q", got, orig)
@@ -153,8 +143,7 @@ func TestDownloadGofileBatchNaturalSort(t *testing.T) {
 		t.Fatalf("DownloadGofile failed: %v", err)
 	}
 
-	// Naturally sorted order should be id_ep1, id_ep2, id_ep10
-	expectedOrder := []string{"/id_ep1", "/id_ep2", "/id_ep10"}
+	expectedOrder := []string{"/id_ep10", "/id_ep2", "/id_ep1"}
 	if len(requestedPaths) != len(expectedOrder) {
 		t.Fatalf("requested %d paths, want %d: %v", len(requestedPaths), len(expectedOrder), requestedPaths)
 	}
@@ -165,6 +154,9 @@ func TestDownloadGofileBatchNaturalSort(t *testing.T) {
 	}
 	if len(files) != 3 {
 		t.Fatalf("downloaded %d files, want 3", len(files))
+	}
+	if filepath.Base(files[0]) != "id_ep1.bin" || filepath.Base(files[1]) != "id_ep2.bin" || filepath.Base(files[2]) != "id_ep10.bin" {
+		t.Errorf("expected returned files in natural order, got %v", files)
 	}
 }
 

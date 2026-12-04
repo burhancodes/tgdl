@@ -1,4 +1,3 @@
-// Package gdrive downloads Google Drive files and folders.
 package gdrive
 
 import (
@@ -42,18 +41,15 @@ var exportMap = map[string]struct{ MIME, Ext string }{
 	"application/vnd.google-apps.drawing":      {"image/png", ".png"},
 }
 
-// ProgressFunc reports cumulative bytes, speed (B/s) and the current file.
 type ProgressFunc func(downloaded int64, speed float64, filename string)
 
 var idRE = regexp.MustCompile(`^[a-zA-Z0-9_-]{25,}$`)
 
-// IsDriveURL reports whether a job URL targets Google Drive.
 func IsDriveURL(u string) bool {
 	return strings.HasPrefix(u, "gdrive:") || strings.HasPrefix(u, "gd2tg:") ||
 		strings.Contains(u, "drive.google.com") || strings.Contains(u, "docs.google.com")
 }
 
-// IDFromURL extracts a Drive file/folder ID from a link or bare ID.
 func IDFromURL(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if idRE.MatchString(raw) {
@@ -86,9 +82,6 @@ func sanitize(name string) string {
 	return name
 }
 
-// ---- authentication ------------------------------------------------------
-
-// Auth resolves Drive credentials for a user.
 type Auth struct {
 	cfg    *config.Config
 	userID int64
@@ -117,7 +110,6 @@ func serviceAccounts(dir string) []string {
 
 func exists(p string) bool { _, err := os.Stat(p); return err == nil }
 
-// HasCredentials reports whether any usable credential source exists.
 func (a *Auth) HasCredentials() bool {
 	acc, tok := a.paths()
 	if a.cfg.UseServiceAccts && len(serviceAccounts(acc)) > 0 || exists(tok) {
@@ -138,7 +130,6 @@ type authorizedUser struct {
 	Expiry       string `json:"expiry,omitempty"`
 }
 
-// persistSource saves refreshed tokens back to disk.
 type persistSource struct {
 	src  oauth2.TokenSource
 	path string
@@ -164,7 +155,6 @@ func (p *persistSource) Token() (*oauth2.Token, error) {
 	return t, nil
 }
 
-// Service builds a Drive service using service accounts first, then OAuth.
 func (a *Auth) Service(ctx context.Context) (*drive.Service, error) {
 	acc, tok := a.paths()
 	type pair struct{ acc, tok string }
@@ -216,7 +206,6 @@ func (a *Auth) Service(ctx context.Context) (*drive.Service, error) {
 	return nil, fmt.Errorf("no valid GDrive credentials found for user %q: provide credentials.json or service account JSON files", who)
 }
 
-// OAuthFlow begins an installed-app OAuth flow from a client-secret file.
 func OAuthFlow(credsJSON []byte, redirect string) (*oauth2.Config, string, error) {
 	if redirect == "" {
 		redirect = "http://127.0.0.1:8080/"
@@ -230,7 +219,6 @@ func OAuthFlow(credsJSON []byte, redirect string) (*oauth2.Config, string, error
 		oauth2.SetAuthURLParam("include_granted_scopes", "true")), nil
 }
 
-// FinishOAuth exchanges the code and saves the token JSON (mode 0600).
 func (a *Auth) FinishOAuth(ctx context.Context, conf *oauth2.Config, code string) error {
 	t, err := conf.Exchange(ctx, strings.TrimSpace(code))
 	if err != nil {
@@ -246,9 +234,6 @@ func (a *Auth) FinishOAuth(ctx context.Context, conf *oauth2.Config, code string
 	return os.WriteFile(path, b, 0o600)
 }
 
-// ---- downloader ----------------------------------------------------------
-
-// Downloader fetches Drive links.
 type Downloader struct {
 	cfg      *config.Config
 	svc      *drive.Service
@@ -339,8 +324,6 @@ func (d *Downloader) list(ctx context.Context, folderID string) ([]*drive.File, 
 	}
 }
 
-// DownloadLink downloads one or more links (JSON array, whitespace list, or a
-// single link) into dest and returns all downloaded files.
 func (d *Downloader) DownloadLink(ctx context.Context, link, dest string) ([]string, error) {
 	if err := os.MkdirAll(dest, 0o755); err != nil {
 		return nil, err
@@ -356,7 +339,6 @@ func (d *Downloader) DownloadLink(ctx context.Context, link, dest string) ([]str
 	if len(urls) == 0 && link != "" {
 		urls = []string{link}
 	}
-	fsutil.SortNatural(urls)
 	failed, total := 0, len(urls)
 	var lastErr error
 	for _, raw := range urls {

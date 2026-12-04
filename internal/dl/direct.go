@@ -15,7 +15,6 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
 	"time"
 
@@ -133,20 +132,7 @@ func (d *Direct) Download(ctx context.Context, destDir, contents string) ([]stri
 	if len(items) == 0 {
 		return nil, fmt.Errorf("%w: no direct URLs provided", ErrDirect)
 	}
-	if len(items) > 1 {
-		sort.SliceStable(items, func(i, j int) bool { return fsutil.NaturalPathLess(itemKey(items[i]), itemKey(items[j])) })
-	}
 	return d.DownloadItems(ctx, destDir, items)
-}
-
-func itemKey(it item) string {
-	if it.Filename != "" || it.Subpath != "" {
-		return filepath.Join(it.Subpath, it.Filename)
-	}
-	if p, err := url.Parse(it.URL); err == nil && path.Base(p.Path) != "." {
-		return path.Base(p.Path)
-	}
-	return it.URL
 }
 
 func stripPrefixes(u string) string {

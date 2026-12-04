@@ -102,7 +102,6 @@ func ParseURLs(raw string) []string {
 	if len(urls) == 0 && raw != "" {
 		urls = []string{raw}
 	}
-	fsutil.SortNatural(urls)
 	return urls
 }
 
