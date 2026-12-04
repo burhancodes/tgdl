@@ -1,118 +1,81 @@
-# Direct & Gallery Downloader Reference
+# Unified Smart Downloader Reference
 
-This guide covers direct HTTP/HTTPS file downloading, gallery-dl media extraction, server mirroring, and supported command flags.
-
----
-
-## Direct Downloader (`/dl`, `/direct`)
-
-The `/dl` (or `/direct`) command uses `aria2c` multi-connection downloading or direct HTTP streams to pull files at maximum speed.
-
-### Syntax
-```text
-/dl [flags] <url>
-/direct [flags] <url>
-```
-
-### Examples
-- Download a single direct file:
-  ```text
-  /dl https://example.com/file.zip
-  ```
-- Download direct file and extract automatically:
-  ```text
-  /dl -uz -p secret123 https://example.com/archive.zip
-  ```
+This guide covers the unified `/dl` command (aliases `/d`, `/get`), backend auto-detection, mixed-URL batches, engine overrides, mirroring, and legacy command presets.
 
 ---
 
-## Gallery Downloader (`/gdl`, `/gallerydl`)
+## Smart Downloader (`/dl`, `/d`, `/get`)
 
-The `/gdl` (or `/gallerydl`) command uses `gallery-dl` to extract media albums, images, artwork, posts, and videos from over 100 supported sites.
+The `/dl` command accepts any mix of:
+- Direct HTTP/HTTPS file links and VOD HLS (`.m3u8`) playlists
+- Google Drive files and folders
+- MEGA files and folders (`mega.nz`, `mega.co.nz`, `mega.io`)
+- GoFile share and bypass links
+- Magnet links, `.torrent` URLs, `.metalink`/`.meta4` URLs, and `ftp://` links
+- Gallery/site links (handled by `gallery-dl` with `cyberdrop-dl` fallback)
+- A replied `.txt` file containing URLs (up to 2 MiB)
+- A replied `.torrent`, `.metalink`, or `.meta4` file
+- Replied Telegram media (with `-uz` to extract or `-m` / `-to` to mirror)
+
+> Note on `/get`: when `/get` is given a URL, download flag, or reply (media, `.txt`, `.torrent`, or message with URLs), it runs a download; otherwise `/get <KEY>` inspects a runtime setting for the bot owner.
 
 ### Syntax
 ```text
-/gdl [flags] <url>
-/gallerydl [flags] <url>
+/dl [flags] <url...>
+/d [flags] <url...>
+/get [flags] <url...>
 ```
 
-### Examples
-- Download a social media post or gallery to Telegram:
-  ```text
-  /gdl -tg https://twitter.com/user/status/123456789
-  ```
-- Download media album with mirror mode enabled:
-  ```text
-  /gdl -m https://pixiv.net/artworks/123456
-  ```
+### Engine Override (`-e` / `--engine`)
+Force a specific backend instead of auto-detection:
+```text
+/dl -e direct <url>
+/dl --engine=aria2 -c 16 -s 16 <url>
+/dl -e gallery-dl <url>
+/dl -e cyberdrop-dl <url>
+```
+Supported engines: `direct`, `aria2`, `gallery-dl`, `cyberdrop-dl`.
+
+### Mixed-URL Batches
+When multiple URLs of different types are passed together (space-separated or via a replied `.txt` file):
+- URLs are classified offline in the exact order you provided.
+- Consecutive Drive, MEGA, GoFile, or direct URLs are batched together; torrent/aria2 and gallery/web URLs run one per group.
+- Each group runs sequentially in its own `g01`, `g02`, ... subdirectory so filenames never collide and upload order matches your input order.
+- If one group fails, it is recorded in the skipped list and remaining groups continue.
 
 ---
 
-## MEGA Downloader (`/mega`, `/meganz`)
+## Legacy Command Presets (Aliases)
 
-The `/mega` (or `/meganz`) command downloads files and full folder hierarchies from **mega.nz**, **mega.co.nz**, and **mega.io**.
+All existing per-service commands remain registered as thin presets to the unified handler:
 
-### Syntax
-```text
-/mega [flags] <mega_url>
-/meganz [flags] <mega_url>
-```
-
-### Examples
-- Download a public file or folder:
-  ```text
-  /mega https://mega.nz/file/ABC#123
-  /mega https://mega.nz/folder/XYZ#456
-  ```
-- Download and automatically extract archives inside MEGA folder:
-  ```text
-  /mega -uz -p secret123 https://mega.nz/folder/XYZ#456
-  ```
-- Mirror MEGA contents to server storage:
-  ```text
-  /mega -m https://mega.nz/file/ABC#123
-  ```
-
----
-
-## Mirror Mode (`/m`, `/mirror`)
-
-The `/m` (or `/mirror`) command mirrors content to enabled cloud hosts (GoFile, FileDitch, Pixeldrain).
-
-### Syntax
-```text
-/m [-to hosts] [-tg] [-uz] <url>
-/mirror [-to hosts] [-tg] [-uz] <url>
-```
-- Replying to a Telegram message with `/m` mirrors the Telegram file.
-- Direct host commands: `/gofile` (or `/gf`), `/fileditch` (or `/fd`), `/pixeldrain` (or `/pd`).
-- `-to <hosts>` selects specific hosts (e.g. `-to gofile,pd`).
-- `-tg` forces uploading to Telegram in addition to mirroring.
-- `-uz` automatically extracts archives before mirroring.
+| Command | Aliases | Preset Behaviour |
+| :--- | :--- | :--- |
+| `/dl` | `/d`, `/get` (with URL/flags/reply) | Auto-detect backend per URL |
+| `/direct` | — | Forces `-e direct` |
+| `/gdl` | `/gallerydl` | Forces `-e gallery-dl` |
+| `/cdl` | `/cyberdropdl` | Forces `-e cyberdrop-dl` |
+| `/tor`, `/aria` | — | Forces `-e aria2` (accepts aria2 flags) |
+| `/mega` | `/meganz` | Auto-detects MEGA links |
+| `/gd2tg` | `/gdrive`, `/gd` | Auto-detects Drive links (reply to `.json` to save credentials) |
+| `/gfdl` | `/gf2tg` | Downloads GoFile links (accepts bare content IDs) |
+| `/unzip` | — | Enables `-uz` extraction |
+| `/m` | `/mirror` | Mirrors to enabled hosts (`-to` selects hosts) |
+| `/gofile` | `/gf`, `/gfup` | Downloads if given a GoFile link; otherwise mirrors to GoFile |
+| `/fileditch` | `/fd`, `/fdup` | Mirrors to FileDitch (`-to` rejected) |
+| `/pixeldrain` | `/pd`, `/pdup` | Mirrors to Pixeldrain (`-to` rejected) |
 
 ---
 
 ## Supported Command Flags
 
-The following flags can be passed to `/dl`, `/gdl`, `/mega`, `/direct`, `/gallerydl`, `/meganz`, and `/mirror`:
-
 | Flag | Aliases | Description |
 | :--- | :--- | :--- |
-| `-m` | `-mirror`, `--mirror` | Enable mirror mode instead of default upload behavior. |
-| `-to <hosts>` | `--to` | Target specific mirror hosts (e.g. `gofile,pd,fd`). |
-| `-tg` | `--tg` | Force upload output back to Telegram. |
+| `-e <engine>` | `--engine` | Force engine (`direct`, `aria2`, `gallery-dl`, `cyberdrop-dl`). |
+| `-m` | `-mirror`, `--mirror` | Enable mirror mode instead of Telegram upload. |
+| `-to <hosts>` | `--to` | Target specific mirror hosts (e.g. `gofile,pd,fd`). Rejected on host-specific presets. |
+| `-tg` | `--tg` | Also upload output to Telegram when mirroring. |
 | `-uz` | `-unzip`, `--unzip` | Automatically extract downloaded archive files upon completion. |
 | `-p <pass>` | `-pass`, `--pass`, `--password` | Specify decryption password for protected archives. |
 
----
-
-## Batch Link Processing
-
-You can process multiple URLs in a single job:
-1. Paste space-separated URLs in the command:
-   ```text
-   /gdl https://example.com/album1 https://example.com/album2
-   /mega https://mega.nz/file/ABC#123 https://mega.nz/file/DEF#456
-   ```
-2. Reply to a `.txt` file containing URLs (one per line) with `/dl`, `/gdl`, or `/mega`.
-
+When routing to `aria2` (magnet/torrent/metalink/`ftp://` targets or `-e aria2`), aria2 flags such as `-c`, `-s`, `--select`, `--cookie`, `--header`, `--out`, `--speed`, `--proxy`, and `--opt k=v` are also supported.

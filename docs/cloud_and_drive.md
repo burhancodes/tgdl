@@ -4,9 +4,9 @@ This guide covers Google Drive downloading (`/gd2tg`), Service Account setup, an
 
 ---
 
-## Google Drive Downloader (`/gd2tg`)
+## Google Drive Downloader (`/dl`, `/gd2tg`)
 
-Download files or full folder structures from Google Drive directly to Telegram.
+Download files or full folder structures from Google Drive directly to Telegram. `/dl` auto-detects Google Drive links; `/gd2tg` (aliases `/gdrive`, `/gd`) remains available and also accepts replied `.json` credential files.
 
 ### Syntax
 ```text

@@ -4,9 +4,9 @@ This guide covers torrent and magnet downloading via `aria2c` and the interactiv
 
 ---
 
-## Torrent Downloader (`/tor`)
+## Torrent Downloader (`/dl`, `/tor`)
 
-Download torrent files or magnet links headlessly with real-time peer count, seeders, and speed metrics.
+Download torrent files or magnet links headlessly with real-time peer count, seeders, and speed metrics. `/dl` auto-detects magnets, `.torrent`, and `.metalink`/`.meta4` inputs; `/tor` remains as an alias.
 
 ### Syntax
 ```text

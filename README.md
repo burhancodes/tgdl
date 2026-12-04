@@ -28,7 +28,8 @@ internal/
 Key design changes from the Python version:
 
 * **Sources are plugins.** `jobs.Source{Name, Match, Fetch}` replaces the 900-line `if/elif` download
-  function; add a provider by implementing the interface and registering it in `DefaultSources`.
+  function; `smartSource` splits mixed-URL batches into sequential per-backend groups, and all legacy
+  commands remain as thin aliases to the unified `/dl` handler. See [docs/design-notes.md](docs/design-notes.md).
 * **No global mutable registries.** Interactive prompts (archive choice, audio conversion,
   passwords) live in the job's own `State`, and disappear with it.
 * **One cancellation model.** Every job has a `context.Context`; cancel kills subprocesses,
@@ -48,8 +49,8 @@ The extension (`.mkv`, `.mp4` …) is kept automatically. See [docs/rename.md](d
 
 ## Torrents & aria2
 
-* `/tor <magnet | .torrent URL>` — download torrents or magnets headlessly (or reply to `.torrent`)
-* `/aria <url | magnet> [flags]` — multi-connection downloading (`-c 16 -s 16`, `--select`, `--cookie`, `--header`, `--out`, `--speed`)
+* `/dl <magnet | .torrent URL>` (or `/tor`, `/aria`) — download torrents, magnets, or metalinks headlessly (or reply to `.torrent`/`.metalink`)
+* `/dl -e aria2 <url | magnet> [flags]` — multi-connection downloading (`-c 16 -s 16`, `--select`, `--cookie`, `--header`, `--out`, `--speed`)
 * `/ts [-p provider] [-t type] <query>` — search across 24 torrent indexers. See [docs/torrents.md](docs/torrents.md).
 
 ## Mirroring to Web Hosts

@@ -39,7 +39,15 @@ Batch extract multiple archives uploaded sequentially.
 
 ---
 
+## Multi-Archive Extraction & Ordering
+
+- Each archive is extracted into its own isolated subdirectory (`extract/<id>/`) using a monotonically increasing archive slot ID.
+- If multiple archives contain identically named members (for example `001.jpg` in both `archive1.zip` and `archive2.zip`), neither is skipped and both sets are uploaded in archive order, then natural filename order.
+- Choosing **Extract & Upload Both** uploads the extracted contents and still uploads the original archive.
+
+> **Upgrade note:** Because extracted file progress keys changed from `extract/<rel>` to `extract/<id>/<rel>`, in-flight jobs that resume across an upgrade from an older version may re-upload previously extracted files.
+
 ## Password Protection & Large File Safeguards
 
 - **Interactive Password Prompt**: If an archive requires a password and none was specified, the bot pauses and prompts you interactively for the password.
-- **Telegram 2GB Limit Safeguard**: If extracted files exceed Telegram's 2GB upload limit, the bot prompts whether to split files into sub-2GB volumes or skip oversized files.
+- **Telegram 2GB Limit Safeguard**: If extracted files exceed Telegram's 2GB upload limit, the bot automatically splits oversized files into sub-2GB volumes.
