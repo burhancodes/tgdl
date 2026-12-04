@@ -205,8 +205,8 @@ func (m *Manager) processFile(st *State, root, f string, nested bool) bool {
 		}
 	}
 
-	if media.ConversionExt[media.Ext(f)] && !st.sess.convertedBefore(name) {
-		st.sess.markConverted(name)
+	if media.ConversionExt[media.Ext(f)] && !st.sess.convertedBefore(key) {
+		st.sess.markConverted(key)
 		f, key = m.convertVideo(st, f, root, key)
 		name = filepath.Base(f)
 	}
@@ -324,11 +324,13 @@ func (m *Manager) handleArchive(st *State, f, rel, key string, unzipJob bool) (s
 	args := st.Args()
 	name := filepath.Base(f)
 	chat := job.ChatID
+	id := st.sess.archiveID(rel)
+	extractDir := filepath.Join(st.Extract, id)
 
 	extractOnly := func() error {
 		statusMsg := m.send(st, status.Extracting(job.ID, name), tg.SendOpts{Keyboard: cancelKeyboard(job.ID)})
 		defer m.del(statusMsg)
-		if err := m.extract(st, f, name); err != nil {
+		if err := m.extract(st, f, name, extractDir); err != nil {
 			return err
 		}
 		ok := m.send(st, statusOK(job.ID, name), tg.SendOpts{})
@@ -337,7 +339,7 @@ func (m *Manager) handleArchive(st *State, f, rel, key string, unzipJob bool) (s
 	}
 
 	uploadExtracted := func() error {
-		if files := fsutil.ListUploadable(st.Extract); len(files) > 0 {
+		if files := fsutil.ListUploadable(extractDir); len(files) > 0 {
 			if len(args.RenameNames) > 0 {
 				st.setRenameInfo("", len(files))
 				for i, nameStr := range args.RenameNames {
@@ -378,6 +380,9 @@ func (m *Manager) handleArchive(st *State, f, rel, key string, unzipJob bool) (s
 				m.processFile(st, st.Extract, ef, true)
 			}
 		}
+		if st.ctx.Err() == nil {
+			_ = os.RemoveAll(extractDir)
+		}
 		return nil
 	}
 
@@ -398,7 +403,6 @@ func (m *Manager) handleArchive(st *State, f, rel, key string, unzipJob bool) (s
 		return true
 	}
 
-	id := st.sess.archiveID(rel)
 	choice, decided := st.sess.archiveChoice(id)
 	if !decided {
 		p := st.sess.archivePrompt(id)
@@ -466,7 +470,7 @@ func (m *Manager) consumeArchive(st *State, f, rel string) {
 	}
 }
 
-func (m *Manager) extract(st *State, path, name string) error {
+func (m *Manager) extract(st *State, path, name, destDir string) error {
 	job := st.Job()
 	limits := archive.ExtractLimits{
 		Threads:          m.d.Cfg.ExtractThreads,
@@ -482,7 +486,7 @@ func (m *Manager) extract(st *State, path, name string) error {
 				}
 				defer m.heavySem.Release(1)
 			}
-			err := archive.Extract(st.ctx, path, st.Extract, st.Args().Password, limits)
+			err := archive.Extract(st.ctx, path, destDir, st.Args().Password, limits)
 			if err == nil {
 				for disk, fn := range archive.ListArchiveFileNames(path, st.Args().Password) {
 					st.SetFileName(disk, fn)
@@ -568,7 +572,7 @@ func (m *Manager) convertVideo(st *State, f, root, key string) (string, string) 
 func (m *Manager) maybeConvertAudio(st *State, f, root, key string) (string, string) {
 	job := st.Job()
 	name := filepath.Base(f)
-	if st.sess.convertedBefore(name) {
+	if st.sess.convertedBefore(key) {
 		return f, key
 	}
 	id := st.sess.convID2(name)
@@ -592,7 +596,7 @@ func (m *Manager) maybeConvertAudio(st *State, f, root, key string) (string, str
 	if choice != ChoiceMP3 {
 		return f, key
 	}
-	st.sess.markConverted(name)
+	st.sess.markConverted(key)
 	out := strings.TrimSuffix(f, filepath.Ext(f)) + "_converted.mp3"
 	msg := m.send(st, status.Converting(job.ID, name, "MP3"), tg.SendOpts{Keyboard: cancelKeyboard(job.ID)})
 	st.setConverting(true, name)
