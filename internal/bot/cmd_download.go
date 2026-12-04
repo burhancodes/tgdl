@@ -12,13 +12,28 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/burhanverse/tgdl/internal/dl"
 	"github.com/burhanverse/tgdl/internal/pacing"
 	"github.com/burhanverse/tgdl/internal/tg"
 	"github.com/burhanverse/tgdl/internal/upload"
 )
+
+type dlPreset struct {
+	engine          string
+	mirror          bool
+	unzip           bool
+	hosts           []upload.HostID
+	gofileSmart     bool
+	allowBareGofile bool
+}
+
+var validEngines = map[string]bool{
+	"direct":       true,
+	"aria2":        true,
+	"gallery-dl":   true,
+	"cyberdrop-dl": true,
+}
 
 func (a *App) cmdHelp(ctx context.Context, u *Update) {
 	text, kb := helpPage("main")
@@ -87,36 +102,153 @@ func (a *App) collectURLs(ctx context.Context, m *Message, fromTokens []string) 
 	return urlsFromText(textOf(r))
 }
 
-func (a *App) cmdMirrorTo(hosts []upload.HostID) HandlerFunc {
+func isTorrentOrMetalinkDoc(doc *Document) bool {
+	if doc == nil {
+		return false
+	}
+	low := strings.ToLower(doc.FileName)
+	return strings.HasSuffix(low, ".torrent") || strings.HasSuffix(low, ".metalink") || strings.HasSuffix(low, ".meta4")
+}
+
+func isAriaTargetURL(u string) bool {
+	low := strings.ToLower(strings.TrimSpace(u))
+	if strings.HasPrefix(low, "magnet:") || strings.HasPrefix(low, "ftp://") ||
+		strings.HasPrefix(low, "torrent:") || strings.HasPrefix(low, "metalink:") ||
+		strings.Contains(low, "magnet:?xt=") {
+		return true
+	}
+	if i := strings.IndexAny(low, "?#"); i >= 0 {
+		low = low[:i]
+	}
+	return strings.HasSuffix(low, ".torrent") || strings.HasSuffix(low, ".metalink") || strings.HasSuffix(low, ".meta4")
+}
+
+func hasAriaTarget(urls []string) bool {
+	for _, u := range urls {
+		if isAriaTargetURL(u) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDownloadFlagToken(t string) bool {
+	low := strings.ToLower(strings.TrimSpace(t))
+	if eq := strings.Index(low, "="); eq > 0 && strings.HasPrefix(low, "-") {
+		low = low[:eq]
+	}
+	switch low {
+	case "-m", "-mirror", "--mirror", "-tg", "--tg", "-uz", "-unzip", "--unzip",
+		"-p", "-pass", "--pass", "--password", "-to", "--to", "-e", "--engine", "--opt":
+		return true
+	}
+	_, ok := ariaFlags[low]
+	return ok
+}
+
+func isDownloadGetRequest(m *Message) bool {
+	if m == nil {
+		return false
+	}
+	for _, t := range tokens(m) {
+		if isURLToken(t) || isDownloadFlagToken(t) {
+			return true
+		}
+	}
+	if m.ReplyToMessage != nil {
+		if mediaOf(m.ReplyToMessage) != nil {
+			return true
+		}
+		if len(urlsFromText(textOf(m.ReplyToMessage))) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) cmdSmartGet(ctx context.Context, u *Update) {
+	if isDownloadGetRequest(u.Message) {
+		a.cmdDownload(dlPreset{})(ctx, u)
+		return
+	}
+	a.cmdGet(ctx, u)
+}
+
+func (a *App) cmdDownload(preset dlPreset) HandlerFunc {
 	return func(ctx context.Context, u *Update) {
 		m := u.Message
-		f := parseFlags(tokens(m))
-		if len(hosts) > 0 && f.ToHosts != "" {
+		toks := tokens(m)
+		f := parseFlags(toks)
+
+		if len(preset.hosts) > 0 && f.ToHosts != "" {
 			a.reply(ctx, m, "-to cannot be used with host-specific commands")
 			return
 		}
-		if len(hosts) == 1 && hosts[0] == upload.GoFile {
-			urls := a.collectURLs(ctx, m, f.URLs)
-			hasGofile := false
+
+		engine := preset.engine
+		if f.Engine != "" {
+			eng := strings.ToLower(strings.TrimSpace(f.Engine))
+			if !validEngines[eng] {
+				a.reply(ctx, m, "Invalid engine. Choose one of: <code>direct</code>, <code>aria2</code>, <code>gallery-dl</code>, <code>cyberdrop-dl</code>.")
+				return
+			}
+			engine = eng
+		}
+
+		urls := a.collectURLs(ctx, m, f.URLs)
+		if len(urls) == 0 && preset.allowBareGofile {
+			for _, t := range toks {
+				if !strings.HasPrefix(t, "-") && dl.IsGofileURL(a.cfg, t) {
+					urls = append(urls, t)
+				}
+			}
+		}
+
+		repliedTorrent := false
+		if len(urls) == 0 && m.ReplyToMessage != nil && isTorrentOrMetalinkDoc(m.ReplyToMessage.Document) {
+			t, err := a.torrentFileTarget(ctx, mediaOf(m.ReplyToMessage))
+			if err != nil {
+				a.reply(ctx, m, "Could not fetch the torrent/metalink file: "+code(err.Error()))
+				return
+			}
+			urls = []string{t}
+			repliedTorrent = true
+		}
+
+		gofileOverride := false
+		if preset.gofileSmart {
 			for _, x := range urls {
 				if dl.IsGofileURL(a.cfg, x) {
-					hasGofile = true
+					gofileOverride = true
 					break
 				}
 			}
-			if !hasGofile {
-				for _, t := range tokens(m) {
+			if !gofileOverride {
+				for _, t := range toks {
 					if !strings.HasPrefix(t, "-") && dl.IsGofileURL(a.cfg, t) {
-						hasGofile = true
+						gofileOverride = true
+						urls = append(urls, t)
 						break
 					}
 				}
 			}
-			if hasGofile {
-				a.cmdGofileDL(ctx, u)
-				return
-			}
 		}
+
+		var ariaOpts map[string]any
+		extraArgs := f.Extra
+		if engine == "aria2" || repliedTorrent || hasAriaTarget(urls) {
+			var rest []string
+			ariaOpts, rest = parseAriaFlags(toks, a.cfg.GlobalSpeedLimit)
+			if len(urls) == 0 {
+				for _, t := range rest {
+					if isURLToken(t) {
+						urls = append(urls, t)
+					}
+				}
+			}
+			extraArgs = nil
+		}
+
 		var mirrorHosts []string
 		if f.ToHosts != "" {
 			parsed, err := upload.ParseHosts(f.ToHosts)
@@ -127,128 +259,57 @@ func (a *App) cmdMirrorTo(hosts []upload.HostID) HandlerFunc {
 			for _, h := range parsed {
 				mirrorHosts = append(mirrorHosts, string(h))
 			}
-		} else if len(hosts) > 0 {
-			for _, h := range hosts {
+		} else if len(preset.hosts) > 0 && !gofileOverride {
+			for _, h := range preset.hosts {
 				mirrorHosts = append(mirrorHosts, string(h))
 			}
 		}
 
-		urls := a.collectURLs(ctx, m, f.URLs)
+		isMirror := f.Mirror || (preset.mirror && !gofileOverride) || f.ToHosts != ""
+		unzip := f.Unzip || preset.unzip
+		uploadTG := f.TG || !isMirror
+
 		args := dl.Args{
-			IsMirror:    true,
-			UploadTG:    f.TG,
-			Unzip:       f.Unzip,
+			Engine:      engine,
 			Password:    f.Password,
+			ExtraArgs:   extraArgs,
+			IsMirror:    isMirror,
+			UploadTG:    uploadTG,
+			Unzip:       unzip,
+			AriaOptions: ariaOpts,
 			MirrorHosts: mirrorHosts,
 		}
+
 		if len(urls) > 0 {
-			a.enqueue(ctx, m, "mirror:"+jobTarget(urls), args)
+			a.enqueue(ctx, m, jobTarget(urls), args)
 			return
 		}
+
 		if _, file := mediaSource(m); file != nil {
-			args.TGFile = file
-			a.enqueue(ctx, m, "mirror_tg:"+file.Name, args)
-			return
+			if unzip {
+				args.TGFile = file
+				a.enqueue(ctx, m, "unzip:"+file.Name, args)
+				return
+			}
+			if isMirror {
+				args.TGFile = file
+				a.enqueue(ctx, m, "mirror_tg:"+file.Name, args)
+				return
+			}
 		}
-		if len(hosts) == 0 {
+
+		cmdName := commandOf(textOf(m))
+		switch {
+		case preset.unzip:
+			a.reply(ctx, m, "Usage: reply to an archive with <code>/unzip [-p password]</code>, or <code>/unzip &lt;url&gt;</code>.")
+		case preset.mirror && len(preset.hosts) == 0:
 			a.reply(ctx, m, "Usage: <code>/m [-to hosts] [-tg] [-uz] &lt;url…&gt;</code> (or reply to a media file or URL list).")
-		} else {
-			a.reply(ctx, m, fmt.Sprintf("Usage: <code>/%s [-tg] [-uz] &lt;url…&gt;</code> (or reply to a media file or URL list).", hosts[0]))
+		case preset.mirror && len(preset.hosts) > 0:
+			a.reply(ctx, m, fmt.Sprintf("Usage: <code>/%s [-tg] [-uz] &lt;url…&gt;</code> (or reply to a media file or URL list).", preset.hosts[0]))
+		default:
+			a.reply(ctx, m, fmt.Sprintf("Usage: <code>/%s [-e engine] [-m] [-to hosts] [-tg] [-uz] [-p pass] &lt;url…&gt;</code> (or reply to links, a <code>.txt</code> list, or a <code>.torrent</code>).", esc(cmdName)))
 		}
 	}
-}
-
-func (a *App) cmdDirect(ctx context.Context, u *Update) {
-	m := u.Message
-	f := parseFlags(tokens(m))
-	urls := a.collectURLs(ctx, m, f.URLs)
-	if len(urls) == 0 {
-		a.reply(ctx, m, "Usage: <code>/dl [-m] [-tg] [-uz] [-p password] &lt;url…&gt;</code> (or reply to a message containing links).")
-		return
-	}
-	a.enqueue(ctx, m, jobTarget(urls), dl.Args{Engine: "direct", IsMirror: f.Mirror, UploadTG: f.TG || !f.Mirror,
-		Unzip: f.Unzip, Password: f.Password})
-}
-
-func (a *App) cmdEngine(engine, name string) HandlerFunc {
-	return func(ctx context.Context, u *Update) {
-		m := u.Message
-		f := parseFlags(tokens(m))
-		urls := a.collectURLs(ctx, m, f.URLs)
-		if len(urls) == 0 {
-			a.reply(ctx, m, fmt.Sprintf("Usage: <code>/%s &lt;url…&gt;</code> or reply to a message or <code>.txt</code> file containing links.", name))
-			return
-		}
-		a.enqueue(ctx, m, jobTarget(urls), dl.Args{Engine: engine, Password: f.Password, ExtraArgs: f.Extra,
-			IsMirror: f.Mirror, UploadTG: f.TG || !f.Mirror, Unzip: f.Unzip})
-	}
-}
-
-func (a *App) cmdGofileDL(ctx context.Context, u *Update) {
-	m := u.Message
-	f := parseFlags(tokens(m))
-	urls := a.collectURLs(ctx, m, f.URLs)
-
-	if len(urls) == 0 {
-		for _, t := range tokens(m) {
-			if !strings.HasPrefix(t, "-") && dl.IsGofileURL(a.cfg, t) {
-				urls = append(urls, t)
-			}
-		}
-	}
-
-	if len(urls) == 0 {
-		a.reply(ctx, m, "Please provide a GoFile link to download (e.g. <code>/gfdl &lt;url&gt;</code>).")
-		return
-	}
-
-	for i, x := range urls {
-		if !strings.HasPrefix(x, "gofile:") && !strings.HasPrefix(x, "gf:") && !strings.HasPrefix(x, "gfdl:") && !strings.HasPrefix(x, "gf2tg:") {
-			urls[i] = "gofile:" + x
-		}
-	}
-
-	a.enqueue(ctx, m, jobTarget(urls), dl.Args{
-		IsMirror: f.Mirror,
-		UploadTG: f.TG || !f.Mirror,
-		Unzip:    f.Unzip,
-		Password: f.Password,
-	})
-}
-
-func (a *App) cmdMega(ctx context.Context, u *Update) {
-	m := u.Message
-	f := parseFlags(tokens(m))
-	urls := a.collectURLs(ctx, m, f.URLs)
-	if len(urls) == 0 {
-		for _, t := range tokens(m) {
-			if strings.Contains(t, "mega.") || strings.HasPrefix(t, "mega:") {
-				urls = append(urls, t)
-			}
-		}
-	}
-	if len(urls) == 0 && m.ReplyToMessage != nil {
-		for _, t := range strings.Fields(textOf(m.ReplyToMessage)) {
-			if strings.Contains(t, "mega.") {
-				urls = append(urls, t)
-			}
-		}
-	}
-	if len(urls) == 0 {
-		a.reply(ctx, m, "Usage: <code>/mega [-m] [-tg] [-uz] [-p password] &lt;mega.nz link&gt;</code> (or reply to a message or .txt file containing links)")
-		return
-	}
-	for i, x := range urls {
-		if !strings.HasPrefix(x, "mega:") {
-			urls[i] = "mega:" + x
-		}
-	}
-	a.enqueue(ctx, m, jobTarget(urls), dl.Args{
-		IsMirror: f.Mirror,
-		UploadTG: f.TG || !f.Mirror,
-		Unzip:    f.Unzip,
-		Password: f.Password,
-	})
 }
 
 func (a *App) cmdDrive(ctx context.Context, u *Update) {
@@ -283,9 +344,19 @@ func (a *App) cmdDrive(ctx context.Context, u *Update) {
 			a.reply(ctx, m, "File too large: credentials file must be under 2 MiB.")
 			return
 		}
-		data, err := os.ReadFile(p)
+		file, err := os.Open(p)
 		if err != nil {
 			a.reply(ctx, m, "Read failed: "+code(err.Error()))
+			return
+		}
+		data, err := io.ReadAll(io.LimitReader(file, (2<<20)+1))
+		_ = file.Close()
+		if err != nil {
+			a.reply(ctx, m, "Read failed: "+code(err.Error()))
+			return
+		}
+		if len(data) > 2<<20 {
+			a.reply(ctx, m, "File too large: credentials file must be under 2 MiB.")
 			return
 		}
 		var parsed map[string]any
@@ -311,7 +382,7 @@ func (a *App) cmdDrive(ctx context.Context, u *Update) {
 				a.reply(ctx, m, "Failed to save service account: "+code(err.Error()))
 				return
 			}
-			a.reply(ctx, m, fmt.Sprintf("✓ Service Account JSON saved for user <code>%d</code> to <code>%s</code>.\nYou can now use <code>/gd2tg &lt;link&gt;</code> to download Google Drive links!", uid, esc(safeName)))
+			a.reply(ctx, m, fmt.Sprintf("✓ Service Account JSON saved for user <code>%d</code> to <code>%s</code>.\nYou can now use <code>/dl &lt;link&gt;</code> or <code>/gd2tg &lt;link&gt;</code> to download Google Drive links!", uid, esc(safeName)))
 			return
 		} else if _, hasToken := parsed["token"]; hasToken || parsed["refresh_token"] != nil {
 			dest := filepath.Join(userAuthDir, "token.json")
@@ -319,7 +390,7 @@ func (a *App) cmdDrive(ctx context.Context, u *Update) {
 				a.reply(ctx, m, "Failed to save OAuth token: "+code(err.Error()))
 				return
 			}
-			a.reply(ctx, m, fmt.Sprintf("✓ OAuth token saved for user <code>%d</code> (<code>token.json</code>).\nYou can now use <code>/gd2tg &lt;link&gt;</code> to download Google Drive links!", uid))
+			a.reply(ctx, m, fmt.Sprintf("✓ OAuth token saved for user <code>%d</code> (<code>token.json</code>).\nYou can now use <code>/dl &lt;link&gt;</code> or <code>/gd2tg &lt;link&gt;</code> to download Google Drive links!", uid))
 			return
 		} else if _, hasInst := parsed["installed"]; hasInst || parsed["web"] != nil || parsed["client_id"] != nil {
 			dest := filepath.Join(userAuthDir, "credentials.json")
@@ -335,23 +406,7 @@ func (a *App) cmdDrive(ctx context.Context, u *Update) {
 		}
 	}
 
-	f := parseFlags(tokens(m))
-	urls := a.collectURLs(ctx, m, f.URLs)
-	if len(urls) == 0 {
-		a.reply(ctx, m, "Usage: <code>/gd2tg [-m] [-tg] [-uz] [-p password] &lt;Google Drive link&gt;</code> (or reply to a message, .txt file containing links, or .json credential file)")
-		return
-	}
-	for i, x := range urls {
-		if !strings.HasPrefix(x, "gdrive:") && !strings.HasPrefix(x, "gd2tg:") {
-			urls[i] = "gdrive:" + x
-		}
-	}
-	a.enqueue(ctx, m, jobTarget(urls), dl.Args{
-		IsMirror: f.Mirror,
-		UploadTG: f.TG || !f.Mirror,
-		Unzip:    f.Unzip,
-		Password: f.Password,
-	})
+	a.cmdDownload(dlPreset{})(ctx, u)
 }
 
 func (a *App) torrentFileTarget(ctx context.Context, f *dl.TGFile) (string, error) {
@@ -368,40 +423,6 @@ func (a *App) torrentFileTarget(ctx context.Context, f *dl.TGFile) (string, erro
 		return "metalink:" + p, nil
 	}
 	return "torrent:" + p, nil
-}
-
-func (a *App) cmdTorrent(ctx context.Context, u *Update) {
-	m := u.Message
-	var target string
-	for _, t := range tokens(m) {
-		if strings.HasPrefix(t, "magnet:") || strings.HasPrefix(t, "http") {
-			target = t
-			break
-		}
-	}
-	if target == "" && m.ReplyToMessage != nil {
-		r := m.ReplyToMessage
-		if r.Document != nil && strings.HasSuffix(strings.ToLower(r.Document.FileName), ".torrent") {
-			t, err := a.torrentFileTarget(ctx, mediaOf(r))
-			if err != nil {
-				a.reply(ctx, m, "Could not fetch the .torrent file: "+code(err.Error()))
-				return
-			}
-			target = t
-		} else {
-			for _, t := range strings.Fields(textOf(r)) {
-				if strings.HasPrefix(t, "magnet:") {
-					target = t
-					break
-				}
-			}
-		}
-	}
-	if target == "" {
-		a.reply(ctx, m, "Usage: <code>/tor &lt;magnet | .torrent URL&gt;</code> or reply to a <code>.torrent</code> file.")
-		return
-	}
-	a.enqueue(ctx, m, target, dl.Args{Engine: "aria2"})
 }
 
 var ariaFlags = map[string]string{
@@ -517,51 +538,3 @@ func parseAriaFlags(toks []string, defaultLimit string) (map[string]any, []strin
 	}
 	return opts, rest
 }
-
-func (a *App) cmdAria(ctx context.Context, u *Update) {
-	m := u.Message
-	opts, rest := parseAriaFlags(tokens(m), a.cfg.GlobalSpeedLimit)
-	var target string
-	for _, t := range rest {
-		if isURLToken(t) || strings.HasPrefix(t, "ftp://") {
-			target = t
-			break
-		}
-	}
-	if target == "" && m.ReplyToMessage != nil {
-		if r := m.ReplyToMessage; r.Document != nil {
-			name := strings.ToLower(r.Document.FileName)
-			if strings.HasSuffix(name, ".torrent") || strings.HasSuffix(name, ".metalink") || strings.HasSuffix(name, ".meta4") {
-				if t, err := a.torrentFileTarget(ctx, mediaOf(r)); err == nil {
-					target = t
-				}
-			}
-		} else if urls := urlsFromText(textOf(m.ReplyToMessage)); len(urls) > 0 {
-			target = urls[0]
-		}
-	}
-	if target == "" {
-		a.reply(ctx, m, "Usage: <code>/aria &lt;url|magnet&gt; [-c N] [-s N] [--select N] [--cookie 'K=V'] [--out NAME] [--speed N] [--opt key=value]</code>")
-		return
-	}
-	a.enqueue(ctx, m, target, dl.Args{Engine: "aria2", AriaOptions: opts})
-}
-
-func (a *App) cmdUnzip(ctx context.Context, u *Update) {
-	m := u.Message
-	f := parseFlags(tokens(m))
-	args := dl.Args{Unzip: true, Password: f.Password}
-	if _, file := mediaSource(m); file != nil {
-		args.TGFile = file
-		a.enqueue(ctx, m, "unzip:"+file.Name, args)
-		return
-	}
-	urls := a.collectURLs(ctx, m, f.URLs)
-	if len(urls) == 0 {
-		a.reply(ctx, m, "Usage: reply to an archive with <code>/unzip [-p password]</code>, or <code>/unzip &lt;url&gt;</code>.")
-		return
-	}
-	a.enqueue(ctx, m, jobTarget(urls), args)
-}
-
-var _ = time.Second

@@ -51,6 +51,9 @@ func hostAllowed(host string) bool {
 }
 
 func isBypassHost(host, bypass string) bool {
+	if bypass == "" {
+		return false
+	}
 	bypass = strings.ToLower(bypass)
 	return host == bypass || strings.HasSuffix(host, "."+bypass)
 }
@@ -73,7 +76,11 @@ func IsGofileURL(cfg *config.Config, raw string) bool {
 	if host == "" {
 		return gofileIDRE.MatchString(raw)
 	}
-	return isBypassHost(host, cfg.GofileBypassHost) || (host != "" && hostAllowed(host))
+	bypass := ""
+	if cfg != nil {
+		bypass = cfg.GofileBypassHost
+	}
+	return isBypassHost(host, bypass) || (host != "" && hostAllowed(host))
 }
 
 func ExtractGofileInfo(cfg *config.Config, raw string) (string, string, bool) {
@@ -111,7 +118,11 @@ func ExtractGofileInfo(cfg *config.Config, raw string) (string, string, bool) {
 		}
 		return t
 	}
-	if isBypassHost(host, cfg.GofileBypassHost) {
+	bypass := ""
+	if cfg != nil {
+		bypass = cfg.GofileBypassHost
+	}
+	if isBypassHost(host, bypass) {
 		if m := bypassPathRE.FindStringSubmatch(path); m != nil {
 			return m[1], trim(m[2]), true
 		}

@@ -86,14 +86,14 @@ func TestMirrorCommand_Selection(t *testing.T) {
 	t.Run("Mirror_All", func(t *testing.T) {
 		app, _, st := setupMirrorTestApp(t)
 		u := makeMsgUpdate("/m https://example.com/test.mp4", nil, nil, nil)
-		app.cmdMirrorTo(nil)(ctx, u)
+		app.cmdDownload(dlPreset{mirror: true})(ctx, u)
 
 		jobs, err := st.ActiveJobsForChat(ctx, 100)
 		if err != nil || len(jobs) != 1 {
 			t.Fatalf("expected 1 job, got %v (err: %v)", len(jobs), err)
 		}
-		if jobs[0].URL != "mirror:https://example.com/test.mp4" {
-			t.Errorf("expected target mirror:https://example.com/test.mp4, got %s", jobs[0].URL)
+		if jobs[0].URL != "https://example.com/test.mp4" {
+			t.Errorf("expected target https://example.com/test.mp4, got %s", jobs[0].URL)
 		}
 		args := dl.ParseArgs(jobs[0].Args)
 		if !args.IsMirror {
@@ -107,7 +107,7 @@ func TestMirrorCommand_Selection(t *testing.T) {
 	t.Run("Mirror_GoFile", func(t *testing.T) {
 		app, _, st := setupMirrorTestApp(t)
 		u := makeMsgUpdate("/gofile https://example.com/test.mp4", nil, nil, nil)
-		app.cmdMirrorTo([]upload.HostID{upload.GoFile})(ctx, u)
+		app.cmdDownload(dlPreset{mirror: true, hosts: []upload.HostID{upload.GoFile}, gofileSmart: true})(ctx, u)
 
 		jobs, err := st.ActiveJobsForChat(ctx, 100)
 		if err != nil || len(jobs) != 1 {
@@ -122,7 +122,7 @@ func TestMirrorCommand_Selection(t *testing.T) {
 	t.Run("Mirror_Pixeldrain", func(t *testing.T) {
 		app, _, st := setupMirrorTestApp(t)
 		u := makeMsgUpdate("/pd https://example.com/test.mp4", nil, nil, nil)
-		app.cmdMirrorTo([]upload.HostID{upload.Pixeldrain})(ctx, u)
+		app.cmdDownload(dlPreset{mirror: true, hosts: []upload.HostID{upload.Pixeldrain}})(ctx, u)
 
 		jobs, err := st.ActiveJobsForChat(ctx, 100)
 		if err != nil || len(jobs) != 1 {
@@ -137,7 +137,7 @@ func TestMirrorCommand_Selection(t *testing.T) {
 	t.Run("Mirror_To_Specific", func(t *testing.T) {
 		app, _, st := setupMirrorTestApp(t)
 		u := makeMsgUpdate("/m -to gofile,pd https://example.com/test.mp4", nil, nil, nil)
-		app.cmdMirrorTo(nil)(ctx, u)
+		app.cmdDownload(dlPreset{mirror: true})(ctx, u)
 
 		jobs, err := st.ActiveJobsForChat(ctx, 100)
 		if err != nil || len(jobs) != 1 {
@@ -152,7 +152,7 @@ func TestMirrorCommand_Selection(t *testing.T) {
 	t.Run("Mirror_To_Unknown", func(t *testing.T) {
 		app, mockTG, st := setupMirrorTestApp(t)
 		u := makeMsgUpdate("/m -to unknown https://example.com/test.mp4", nil, nil, nil)
-		app.cmdMirrorTo(nil)(ctx, u)
+		app.cmdDownload(dlPreset{mirror: true})(ctx, u)
 
 		jobs, err := st.ActiveJobsForChat(ctx, 100)
 		if err != nil || len(jobs) != 0 {
@@ -166,7 +166,7 @@ func TestMirrorCommand_Selection(t *testing.T) {
 	t.Run("Mirror_To_RejectedOnSpecific", func(t *testing.T) {
 		app, mockTG, st := setupMirrorTestApp(t)
 		u := makeMsgUpdate("/gofile -to pd https://example.com/test.mp4", nil, nil, nil)
-		app.cmdMirrorTo([]upload.HostID{upload.GoFile})(ctx, u)
+		app.cmdDownload(dlPreset{mirror: true, hosts: []upload.HostID{upload.GoFile}, gofileSmart: true})(ctx, u)
 
 		jobs, err := st.ActiveJobsForChat(ctx, 100)
 		if err != nil || len(jobs) != 0 {
@@ -186,13 +186,13 @@ func TestMirrorCommand_MultipleURLs(t *testing.T) {
 	ctx := context.Background()
 	app, _, st := setupMirrorTestApp(t)
 	u := makeMsgUpdate("/m https://example.com/1.mp4 https://example.com/2.mp4", nil, nil, nil)
-	app.cmdMirrorTo(nil)(ctx, u)
+	app.cmdDownload(dlPreset{mirror: true})(ctx, u)
 
 	jobs, err := st.ActiveJobsForChat(ctx, 100)
 	if err != nil || len(jobs) != 1 {
 		t.Fatalf("expected 1 job for multiple URLs, got %d", len(jobs))
 	}
-	expectedTarget := `mirror:["https://example.com/1.mp4","https://example.com/2.mp4"]`
+	expectedTarget := `["https://example.com/1.mp4","https://example.com/2.mp4"]`
 	if jobs[0].URL != expectedTarget {
 		t.Errorf("expected target %q, got %q", expectedTarget, jobs[0].URL)
 	}
@@ -212,13 +212,13 @@ func TestMirrorCommand_RepliedTextFile(t *testing.T) {
 		},
 	}
 	u := makeMsgUpdate("/m", reply, nil, nil)
-	app.cmdMirrorTo(nil)(ctx, u)
+	app.cmdDownload(dlPreset{mirror: true})(ctx, u)
 
 	jobs, err := st.ActiveJobsForChat(ctx, 100)
 	if err != nil || len(jobs) != 1 {
 		t.Fatalf("expected 1 job for replied text file, got %d (err: %v)", len(jobs), err)
 	}
-	expectedTarget := `mirror:["https://example.com/url1.mp4","https://example.com/url2.mp4"]`
+	expectedTarget := `["https://example.com/url1.mp4","https://example.com/url2.mp4"]`
 	if jobs[0].URL != expectedTarget {
 		t.Errorf("expected target %q, got %q", expectedTarget, jobs[0].URL)
 	}
@@ -237,7 +237,7 @@ func TestMirrorCommand_TelegramFileInput(t *testing.T) {
 		},
 	}
 	u := makeMsgUpdate("/m", reply, nil, nil)
-	app.cmdMirrorTo(nil)(ctx, u)
+	app.cmdDownload(dlPreset{mirror: true})(ctx, u)
 
 	jobs, err := st.ActiveJobsForChat(ctx, 100)
 	if err != nil || len(jobs) != 1 {
@@ -258,14 +258,14 @@ func TestMirrorCommand_GofileDownloader(t *testing.T) {
 	t.Run("Gofile_Download", func(t *testing.T) {
 		app, _, st := setupMirrorTestApp(t)
 		u := makeMsgUpdate("/gofile https://gofile.io/d/abc123", nil, nil, nil)
-		app.cmdMirrorTo([]upload.HostID{upload.GoFile})(ctx, u)
+		app.cmdDownload(dlPreset{mirror: true, hosts: []upload.HostID{upload.GoFile}, gofileSmart: true})(ctx, u)
 
 		jobs, err := st.ActiveJobsForChat(ctx, 100)
 		if err != nil || len(jobs) != 1 {
 			t.Fatalf("expected 1 job, got %d", len(jobs))
 		}
-		if jobs[0].URL != "gofile:https://gofile.io/d/abc123" {
-			t.Errorf("expected target gofile:https://gofile.io/d/abc123, got %s", jobs[0].URL)
+		if jobs[0].URL != "https://gofile.io/d/abc123" {
+			t.Errorf("expected target https://gofile.io/d/abc123, got %s", jobs[0].URL)
 		}
 		args := dl.ParseArgs(jobs[0].Args)
 		if args.IsMirror {
@@ -276,14 +276,14 @@ func TestMirrorCommand_GofileDownloader(t *testing.T) {
 	t.Run("Gfdl_Download", func(t *testing.T) {
 		app, _, st := setupMirrorTestApp(t)
 		u := makeMsgUpdate("/gfdl https://gofile.io/d/def456", nil, nil, nil)
-		app.cmdGofileDL(ctx, u)
+		app.cmdDownload(dlPreset{allowBareGofile: true})(ctx, u)
 
 		jobs, err := st.ActiveJobsForChat(ctx, 100)
 		if err != nil || len(jobs) != 1 {
 			t.Fatalf("expected 1 job, got %d", len(jobs))
 		}
-		if jobs[0].URL != "gofile:https://gofile.io/d/def456" {
-			t.Errorf("expected target gofile:https://gofile.io/d/def456, got %s", jobs[0].URL)
+		if jobs[0].URL != "https://gofile.io/d/def456" {
+			t.Errorf("expected target https://gofile.io/d/def456, got %s", jobs[0].URL)
 		}
 	})
 }

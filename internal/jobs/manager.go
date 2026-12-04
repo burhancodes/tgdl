@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/burhanverse/tgdl/internal/archive"
+	"github.com/burhanverse/tgdl/internal/config"
 	"github.com/burhanverse/tgdl/internal/dl"
 	"github.com/burhanverse/tgdl/internal/fsutil"
 	"github.com/burhanverse/tgdl/internal/media"
@@ -604,6 +605,10 @@ func (m *Manager) downloadStage(st *State) {
 }
 
 func (m *Manager) monitorDisk(ctx context.Context, st *State) {
+	monitorDisk(ctx, m.d.Cfg, st)
+}
+
+func monitorDisk(ctx context.Context, cfg *config.Config, st *State) {
 	interval := 2 * time.Second
 	timer := time.NewTimer(interval)
 	defer timer.Stop()
@@ -651,13 +656,15 @@ func (m *Manager) monitorDisk(ctx context.Context, st *State) {
 
 			st.observeDisk(totalSize, newestFile)
 
-			if free, err := fsutil.FreeDiskSpace(m.d.Cfg.DownloadsDir()); err == nil && int64(free) < m.d.Cfg.MinFreeDiskBytes {
-				errMsg := fmt.Sprintf("free disk space dropped below minimum limit (%s < %s)",
-					status.Size(float64(free)), status.Size(float64(m.d.Cfg.MinFreeDiskBytes)))
-				st.setFatal(errMsg)
-				st.cancel()
-				st.kill()
-				return
+			if cfg != nil {
+				if free, err := fsutil.FreeDiskSpace(cfg.DownloadsDir()); err == nil && int64(free) < cfg.MinFreeDiskBytes {
+					errMsg := fmt.Sprintf("free disk space dropped below minimum limit (%s < %s)",
+						status.Size(float64(free)), status.Size(float64(cfg.MinFreeDiskBytes)))
+					st.setFatal(errMsg)
+					st.cancel()
+					st.kill()
+					return
+				}
 			}
 
 			if fileCount < 500 {

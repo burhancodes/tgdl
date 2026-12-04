@@ -362,20 +362,20 @@ func (a *App) register() {
 	cmd([]string{"start", "help"}, a.cmdHelp)
 	cmd([]string{"status"}, a.cmdStatus)
 	cmd([]string{"cancel"}, a.cmdCancel)
-	cmd([]string{"m", "mirror"}, a.cmdMirrorTo(nil))
-	cmd([]string{"gofile", "gf", "gfup"}, a.cmdMirrorTo([]upload.HostID{upload.GoFile}))
-	cmd([]string{"fileditch", "fd", "fdup"}, a.cmdMirrorTo([]upload.HostID{upload.FileDitch}))
-	cmd([]string{"pixeldrain", "pd", "pdup"}, a.cmdMirrorTo([]upload.HostID{upload.Pixeldrain}))
-	cmd([]string{"gfdl", "gf2tg"}, a.cmdGofileDL)
-	cmd([]string{"dl", "direct"}, a.cmdDirect)
-	cmd([]string{"gdl", "gallerydl"}, a.cmdEngine("gallery-dl", "gdl"))
-	cmd([]string{"cdl", "cyberdropdl"}, a.cmdEngine("cyberdrop-dl", "cdl"))
-	cmd([]string{"mega", "meganz"}, a.cmdMega)
-	cmd([]string{"tor"}, a.cmdTorrent)
-	cmd([]string{"aria"}, a.cmdAria)
+	cmd([]string{"m", "mirror"}, a.cmdDownload(dlPreset{mirror: true}))
+	cmd([]string{"gofile", "gf", "gfup"}, a.cmdDownload(dlPreset{mirror: true, hosts: []upload.HostID{upload.GoFile}, gofileSmart: true}))
+	cmd([]string{"fileditch", "fd", "fdup"}, a.cmdDownload(dlPreset{mirror: true, hosts: []upload.HostID{upload.FileDitch}}))
+	cmd([]string{"pixeldrain", "pd", "pdup"}, a.cmdDownload(dlPreset{mirror: true, hosts: []upload.HostID{upload.Pixeldrain}}))
+	cmd([]string{"gfdl", "gf2tg"}, a.cmdDownload(dlPreset{allowBareGofile: true}))
+	cmd([]string{"dl", "d"}, a.cmdDownload(dlPreset{}))
+	cmd([]string{"direct"}, a.cmdDownload(dlPreset{engine: "direct"}))
+	cmd([]string{"gdl", "gallerydl"}, a.cmdDownload(dlPreset{engine: "gallery-dl"}))
+	cmd([]string{"cdl", "cyberdropdl"}, a.cmdDownload(dlPreset{engine: "cyberdrop-dl"}))
+	cmd([]string{"mega", "meganz"}, a.cmdDownload(dlPreset{}))
+	cmd([]string{"tor", "aria"}, a.cmdDownload(dlPreset{engine: "aria2"}))
 	cmd([]string{"ts"}, a.cmdTorrentSearch)
 	cmd([]string{"gd2tg", "gdrive", "gd"}, a.cmdDrive)
-	cmd([]string{"unzip"}, a.cmdUnzip)
+	cmd([]string{"unzip"}, a.cmdDownload(dlPreset{unzip: true}))
 	cmd([]string{"gofilekey", "gofile_key"}, a.cmdKey("gofile", "GoFile"))
 	cmd([]string{"pdkey", "pixeldrainkey", "pd_key"}, a.cmdKey("pixeldrain", "Pixeldrain"))
 	cmd([]string{"fdkey", "fileditchkey", "fd_key"}, a.cmdKey("fileditch", "FileDitch"))
@@ -384,7 +384,7 @@ func (a *App) register() {
 	cmd([]string{"rename"}, a.cmdRename)
 	cmd([]string{"settings"}, a.cmdSettings)
 	cmd([]string{"set"}, a.cmdSet)
-	cmd([]string{"get"}, a.cmdGet)
+	cmd([]string{"get"}, a.cmdSmartGet)
 	cmd([]string{"unset"}, a.cmdUnset)
 	cmd([]string{"restart"}, a.cmdRestart)
 
@@ -544,7 +544,7 @@ func (a *App) Default(ctx context.Context, u *Update) {
 		if c, ok := a.matchCommand(m.Caption); ok {
 			switch c {
 			case "unzip":
-				a.cmdUnzip(ctx, u)
+				a.cmdDownload(dlPreset{unzip: true})(ctx, u)
 				return
 			case "rename":
 				a.cmdRename(ctx, u)
@@ -717,8 +717,8 @@ func (a *App) enqueue(ctx context.Context, m *Message, target string, args dl.Ar
 	}
 }
 
-var urlPrefixes = []string{"http://", "https://", "magnet:", "gdrive:", "gd2tg:", "mega:", "gofile:", "gf:", "gfdl:",
-	"gf2tg:", "fpd:", "cdl:", "direct:"}
+var urlPrefixes = []string{"http://", "https://", "ftp://", "magnet:", "gdrive:", "gd2tg:", "mega:", "gofile:", "gf:", "gfdl:",
+	"gf2tg:", "fpd:", "cdl:", "direct:", "torrent:", "metalink:"}
 
 func isURLToken(t string) bool {
 	for _, p := range urlPrefixes {
@@ -731,6 +731,7 @@ func isURLToken(t string) bool {
 
 type flags struct {
 	Mirror, TG, Unzip bool
+	Engine            string
 	Password          string
 	ToHosts           string
 	URLs              []string
@@ -750,6 +751,13 @@ func parseFlags(toks []string) flags {
 			f.TG = true
 		case low == "-uz" || low == "-unzip" || low == "--unzip":
 			f.Unzip = true
+		case low == "-e" || low == "--engine":
+			if i+1 < len(toks) && !strings.HasPrefix(toks[i+1], "-") {
+				i++
+				f.Engine = strings.TrimSpace(toks[i])
+			}
+		case strings.HasPrefix(low, "-e=") || strings.HasPrefix(low, "--engine="):
+			f.Engine = strings.TrimSpace(t[strings.Index(t, "=")+1:])
 		case low == "-to" || low == "--to":
 			if i+1 < len(toks) && !strings.HasPrefix(toks[i+1], "-") {
 				i++

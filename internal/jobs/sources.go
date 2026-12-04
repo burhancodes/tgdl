@@ -50,9 +50,45 @@ type Source interface {
 
 type DiskMonitored interface{ DiskMonitored() bool }
 
+func stripURLQuery(u string) string {
+	if i := strings.IndexAny(u, "?#"); i >= 0 {
+		return u[:i]
+	}
+	return u
+}
+
 func isTorrentURL(u string) bool {
-	return strings.HasPrefix(u, "magnet:") || strings.HasPrefix(u, "torrent:") ||
-		strings.HasSuffix(u, ".torrent") || strings.Contains(u, "magnet:?xt=")
+	low := strings.ToLower(strings.TrimSpace(u))
+	return strings.HasPrefix(low, "magnet:") || strings.HasPrefix(low, "torrent:") ||
+		strings.HasSuffix(stripURLQuery(low), ".torrent") || strings.Contains(low, "magnet:?xt=")
+}
+
+func isMetalinkURL(u string) bool {
+	low := strings.ToLower(strings.TrimSpace(u))
+	clean := stripURLQuery(low)
+	return strings.HasPrefix(low, "metalink:") || strings.HasSuffix(clean, ".metalink") || strings.HasSuffix(clean, ".meta4")
+}
+
+func isAriaTarget(u string) bool {
+	low := strings.ToLower(strings.TrimSpace(u))
+	return isTorrentURL(u) || isMetalinkURL(u) || strings.HasPrefix(low, "ftp://")
+}
+
+func hasTorrentOrMetalink(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if strings.HasPrefix(raw, "[") {
+		var list []string
+		if json.Unmarshal([]byte(raw), &list) == nil && len(list) > 0 {
+			for _, u := range list {
+				if isTorrentURL(u) || isMetalinkURL(u) {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	u := dl.FirstURL(raw)
+	return isTorrentURL(u) || isMetalinkURL(u)
 }
 
 func fail(format string, a ...any) dl.Result { return dl.Result{ErrorTail: fmt.Sprintf(format, a...)} }
@@ -71,11 +107,12 @@ func listAll(dir string) []string {
 }
 
 func DefaultSources(d *Deps) []Source {
-	return []Source{
+	inner := []Source{
 		&unzipSource{d}, &renameSource{d}, &driveSource{d}, &megaSource{d}, &gofileSource{d},
 		&ariaSource{d}, &mirrorTGSource{d}, &mirrorSource{d},
 		&cyberdropSource{d}, &directSource{d}, &galleryDLSource{d},
 	}
+	return append([]Source{newSmartSource(d, inner)}, inner...)
 }
 
 type renameSource struct{ d *Deps }
@@ -268,7 +305,7 @@ type mirrorTGSource struct{ d *Deps }
 
 func (mirrorTGSource) Name() string { return "mirror-telegram" }
 func (mirrorTGSource) Match(r *Request) bool {
-	return strings.HasPrefix(r.URL, "mirror_tg:") && r.Args.TGFile != nil
+	return (strings.HasPrefix(r.URL, "mirror_tg:") || (r.Args.IsMirror && !r.Args.Unzip)) && r.Args.TGFile != nil
 }
 func (s mirrorTGSource) Fetch(ctx context.Context, r *Request) dl.Result {
 	p, err := downloadTG(ctx, s.d, r.St, r.Args.TGFile, r.Dest)
@@ -351,7 +388,7 @@ type ariaSource struct{ d *Deps }
 
 func (ariaSource) Name() string { return "aria2" }
 func (ariaSource) Match(r *Request) bool {
-	return isTorrentURL(r.URL) || r.Args.Engine == "aria2"
+	return isAriaTarget(r.URL) || r.Args.Engine == "aria2"
 }
 func (s ariaSource) Fetch(ctx context.Context, r *Request) dl.Result {
 	st := r.St

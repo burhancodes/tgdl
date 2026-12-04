@@ -41,7 +41,7 @@ func (m *Manager) uploadStage(st *State) {
 	}
 
 	first := dl.FirstURL(job.URL)
-	waitAll := isTorrentURL(first) || args.ArchiveFormat != "" || args.Unzip || args.Engine == "aria2" ||
+	waitAll := hasTorrentOrMetalink(job.URL) || args.ArchiveFormat != "" || args.Unzip || args.Engine == "aria2" ||
 		strings.HasPrefix(first, "unzip:")
 	if waitAll {
 		select {
