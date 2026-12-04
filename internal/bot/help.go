@@ -8,7 +8,7 @@ var helpPages = map[string]string{
 		"Use /status to watch jobs and /cancel to stop them.",
 	"dl": "<b>Smart Downloads</b>\n" +
 		"• <code>/dl [-e engine] [-m] [-to hosts] [-tg] [-uz] [-p pass] &lt;url…&gt;</code> (aliases: <code>/d</code>, <code>/get</code>) — auto-detects the backend per URL, including mixed batches and replied <code>.txt</code> / <code>.torrent</code> / <code>.metalink</code> files\n" +
-		"• <code>-e &lt;direct|aria2|gallery-dl|cyberdrop-dl&gt;</code> — force a specific engine (also supports aria2 flags like <code>-c</code>, <code>-s</code>, <code>--select</code>, <code>--out</code>, <code>--opt k=v</code>)\n" +
+		"• <code>-e &lt;direct|aria2|gallery-dl|cyberdrop-dl|umd&gt;</code> — force a specific engine (also supports aria2 flags like <code>-c</code>, <code>-s</code>, <code>--select</code>, <code>--out</code>, <code>--opt k=v</code>)\n" +
 		"• <code>/m [-to hosts] [-tg] [-uz]</code> — mirror to enabled hosts (or specific with <code>-to gofile,pd</code>)\n" +
 		"• <code>/gofile</code>, <code>/fileditch</code>, <code>/pixeldrain</code> — mirror to a specific host (<code>/gofile</code> downloads if given a GoFile link)\n" +
 		"• Legacy presets still work: <code>/direct</code>, <code>/gdl</code>, <code>/cdl</code>, <code>/mega</code>, <code>/gd2tg</code>, <code>/gfdl</code>, <code>/tor</code>, <code>/aria</code>.\n" +
@@ -28,7 +28,7 @@ var helpPages = map[string]string{
 		"• <code>/m</code>, <code>/gofile</code>, <code>/fileditch</code>, <code>/pixeldrain</code> (aliases: <code>/gf</code>, <code>/fd</code>, <code>/pd</code>) — mirror URLs or replied files\n" +
 		"• <code>/gofilekey</code>, <code>/pdkey</code>, <code>/fdkey</code> — store your personal API keys",
 	"cookies": "<b>Cookies</b>\n" +
-		"• <code>/cookies</code> — reply to cookies.txt to save it (used by gallery-dl and cyberdrop-dl)\n" +
+		"• <code>/cookies</code> — reply to cookies.txt to save it (used by gallery-dl, cyberdrop-dl and umd)\n" +
 		"• <code>/cookies delete</code> — delete saved cookies",
 	"rename": "<b>Rename</b>\n" +
 		"• Reply to a file with <code>/rename &lt;new name&gt;</code>. The extension is kept automatically.\n" +

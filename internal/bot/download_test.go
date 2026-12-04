@@ -64,6 +64,7 @@ func TestDownloadCommand_EngineOverride(t *testing.T) {
 			"/dl -e direct https://example.com/page",
 			"/dl --engine=gallery-dl https://example.com/page",
 			"/dl --engine cyberdrop-dl https://example.com/page",
+			"/dl -e umd -l 5 --no-cache --cookies-file /etc/passwd https://fapello.com/model/",
 			"/dl -e aria2 -c 8 --opt dir=/etc https://example.com/file.zip",
 		} {
 			app, _, st := setupDownloadTestApp(t)
@@ -75,6 +76,12 @@ func TestDownloadCommand_EngineOverride(t *testing.T) {
 			args := dl.ParseArgs(jobs[0].Args)
 			if args.Engine == "" {
 				t.Errorf("%q: expected non-empty engine", cmd)
+			}
+			if strings.Contains(cmd, "umd") {
+				wantExtra := []string{"-l", "5", "--no-cache"}
+				if len(args.ExtraArgs) != len(wantExtra) || args.ExtraArgs[0] != wantExtra[0] || args.ExtraArgs[1] != wantExtra[1] || args.ExtraArgs[2] != wantExtra[2] {
+					t.Errorf("expected umd ExtraArgs %v, got %v", wantExtra, args.ExtraArgs)
+				}
 			}
 			if strings.Contains(cmd, "aria2") {
 				if args.AriaOptions["max-connection-per-server"] != "8" {

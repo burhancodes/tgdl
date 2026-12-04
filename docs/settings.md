@@ -161,6 +161,8 @@ Settings commands and callbacks are strictly restricted to the bot owner (`OWNER
 | `CDL_RETRIES` | `int` | `3` | Live | Download retry attempts for cyberdrop-dl files |
 | `CDL_MAX_RUN_RETRIES` | `int` | `3` | Live | Subprocess retry attempts for cyberdrop-dl runs |
 | `CDL_BACKOFF_BASE_S` | `duration` | `30s` | Live | Base exponential backoff delay for cyberdrop-dl |
+| `UMD_ENABLED` | `bool` | `true` | Live | Enable Universal Media Downloader (umd-dl) backend |
+| `UMD_BINARY` | `path` | `*(empty)*` | Read-Only | Optional path override for the umd-dl binary |
 | `CDL_BACKOFF_MULTIPLIER` | `float` | `2.5` | Live | Multiplier for cyberdrop-dl exponential backoff retry |
 
 ### Upload hosts

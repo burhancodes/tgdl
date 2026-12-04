@@ -57,14 +57,17 @@ func NewManager(d *Deps, lim *pacing.TelegramLimiter) *Manager {
 	}
 	hs := NewResizableSemaphore(mcHeavy)
 	d.HeavySem = hs
-	return &Manager{
-		d: d, sources: DefaultSources(d), lim: lim,
+	m := &Manager{
+		d: d, lim: lim,
 		up:       newTGUploader(d.TG, lim, d.Cfg.UploadLimit(), d.Cfg.AlbumMaxTotalBytes),
 		dlSem:    NewResizableSemaphore(mcDL),
 		ulSem:    NewResizableSemaphore(mcUL),
 		heavySem: hs,
 		states:   map[string]*State{},
 	}
+	d.RegisterTempDir = m.RegisterTempDir
+	m.sources = DefaultSources(d)
+	return m
 }
 
 func (m *Manager) Start(ctx context.Context) error {

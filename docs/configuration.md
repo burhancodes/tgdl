@@ -6,7 +6,7 @@ This guide explains per-user `cookies.txt` management, live task monitoring, job
 
 ## Cookies Manager (`/cookies`)
 
-Configure custom authentication cookies for `gallery-dl` and `cyberdrop-dl`.
+Configure custom authentication cookies for `gallery-dl`, `cyberdrop-dl`, and `umd-dl` (e.g. SimpCity, Coomer).
 
 ### Syntax
 ```text
@@ -99,6 +99,13 @@ Configure access control and security policies in `.env`:
 - `TORRENT_TIMEOUT`: Timeout in seconds for torrent downloads and search RPC requests (default `120`).
 - `SEARCH_LIMIT`: Maximum search results to fetch for Telegraph pagination (default `300`).
 - `ARIA_MAX_CONCURRENT_DOWNLOADS`: Maximum concurrent downloads in aria2 daemon (default `1`).
+
+---
+
+## Universal Media Downloader (`umd-dl`) Settings (`.env`)
+
+- `UMD_ENABLED`: Enable `umd-dl` auto-detection and fallback (default `true`, live-configurable via `/set`).
+- `UMD_BINARY`: Optional path override for the `umd-dl` binary (default empty = look up `umd-dl` on `PATH`, read-only).
 
 ---
 

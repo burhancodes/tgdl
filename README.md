@@ -1,7 +1,7 @@
 # tgdl (Go)
 
 A Telegram bot that downloads from direct links, HLS, torrents/magnets, Google Drive, MEGA, GoFile,
-gallery-dl / cyberdrop-dl sites, and uploads to Telegram or mirrors to GoFile,
+gallery-dl / cyberdrop-dl / UMD (`umd-dl`) sites, and uploads to Telegram or mirrors to GoFile,
 FileDitch and Pixeldrain. Go rewrite of the Python `tgdl` project.
 
 ## Architecture
@@ -85,7 +85,7 @@ go build -o tgdl ./cmd/tgdl
 or `docker compose up -d --build`. Required keys are `TG_API_ID`, `TG_API_HASH`, and `TG_BOT_TOKEN` (see `.env.example`).
 
 External tools used at runtime: `ffmpeg`, `aria2c`, `7z`/`unrar`/`unzip`, `gallery-dl`,
-`cyberdrop-dl`, `node` (torrent-search sidecar in `scraper/`).
+`cyberdrop-dl`, `umd-dl`, `node` (torrent-search sidecar in `scraper/`).
 
 ## Behaviour notes / known differences
 

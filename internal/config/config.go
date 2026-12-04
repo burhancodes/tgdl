@@ -55,6 +55,9 @@ type Config struct {
 	CDLBackoffBase     time.Duration
 	CDLBackoffMultiple float64
 
+	UMDEnabled bool
+	UMDBinary  string
+
 	GlobalSpeedLimit string
 	HLSTimeout       time.Duration
 
@@ -152,6 +155,9 @@ func Load() (*Config, error) {
 		CDLMaxRunRetries:   envInt("CDL_MAX_RUN_RETRIES", 3),
 		CDLBackoffBase:     envSeconds("CDL_BACKOFF_BASE_S", 30),
 		CDLBackoffMultiple: envFloat("CDL_BACKOFF_MULTIPLIER", 2.5),
+
+		UMDEnabled: envBool("UMD_ENABLED", true),
+		UMDBinary:  envStr("UMD_BINARY", ""),
 
 		GlobalSpeedLimit: envStr("GLOBAL_DOWNLOAD_SPEED_LIMIT", "20M"),
 		HLSTimeout:       envSeconds("HLS_DOWNLOAD_TIMEOUT", 300),
@@ -383,4 +389,16 @@ func (c *Config) SetGlobalSpeedLimit(val string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.GlobalSpeedLimit = val
+}
+
+func (c *Config) GetUMDEnabled() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.UMDEnabled
+}
+
+func (c *Config) SetUMDEnabled(val bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.UMDEnabled = val
 }

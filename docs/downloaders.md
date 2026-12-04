@@ -12,7 +12,7 @@ The `/dl` command accepts any mix of:
 - MEGA files and folders (`mega.nz`, `mega.co.nz`, `mega.io`)
 - GoFile share and bypass links
 - Magnet links, `.torrent` URLs, `.metalink`/`.meta4` URLs, and `ftp://` links
-- Gallery/site links (handled by `gallery-dl` with `cyberdrop-dl` fallback)
+- Gallery/site links (handled by `gallery-dl`, `cyberdrop-dl`, or `umd-dl` depending on host)
 - A replied `.txt` file containing URLs (up to 2 MiB)
 - A replied `.torrent`, `.metalink`, or `.meta4` file
 - Replied Telegram media (with `-uz` to extract or `-m` / `-to` to mirror)
@@ -33,8 +33,24 @@ Force a specific backend instead of auto-detection:
 /dl --engine=aria2 -c 16 -s 16 <url>
 /dl -e gallery-dl <url>
 /dl -e cyberdrop-dl <url>
+/dl -e umd -l 20 <url>
 ```
-Supported engines: `direct`, `aria2`, `gallery-dl`, `cyberdrop-dl`.
+Supported engines: `direct`, `aria2`, `gallery-dl`, `cyberdrop-dl`, `umd`.
+
+---
+
+## Universal Media Downloader (`umd-dl`)
+
+When `UMD_ENABLED=true` (default), `/dl` automatically routes supported UMD sites:
+- **UMD-specialty sites (UMD tried first, then `gallery-dl` → `cyberdrop-dl`):**
+  - Fapello (`fapello.com`)
+  - Imaglr (`imaglr.com`)
+  - JpgFish (`jpg5.su`, `jpg6.su`, `jpg7.cr`)
+  - Saint (`saint.to`, `saint2.su`, `saint2.cr`, `turbo.cr`)
+  - SimpCity (`simpcity.cr`, requires `/cookies`)
+- **Overlap sites (`gallery-dl` → `cyberdrop-dl` tried first, with `umd-dl` as fallback):**
+  - Bunkr (`bunkr.*`), Coomer (`coomer.*`), Cyberdrop (`cyberdrop.*`), Erome (`erome.com`), Kemono (`kemono.*`), Reddit (`reddit.com`), RedGifs (`redgifs.com`).
+- **Safe UMD flags via `/dl -e umd`:** `-l` / `--limit` (max files), `-p` / `--parallel` (1–10), `-e` / `--extensions` (comma-separated extensions), `--no-cache`. File-loading flags (`--cookies-file`, `--cf`, `--cookies-auto`, `-d`) are rejected; upload your `cookies.txt` via `/cookies` instead (used for SimpCity and Coomer).
 
 ### Mixed-URL Batches
 When multiple URLs of different types are passed together (space-separated or via a replied `.txt` file):

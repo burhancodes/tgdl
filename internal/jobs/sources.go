@@ -24,14 +24,15 @@ import (
 )
 
 type Deps struct {
-	Cfg      *config.Config
-	Store    *store.Store
-	TG       tg.Client
-	Keys     *upload.Keys
-	Hosts    *upload.Hosts
-	Runner   *dl.Runner
-	Aria     *torrent.Aria2
-	HeavySem *ResizableSemaphore
+	Cfg             *config.Config
+	Store           *store.Store
+	TG              tg.Client
+	Keys            *upload.Keys
+	Hosts           *upload.Hosts
+	Runner          *dl.Runner
+	Aria            *torrent.Aria2
+	HeavySem        *ResizableSemaphore
+	RegisterTempDir func(string) func()
 }
 
 type Request struct {
@@ -110,7 +111,7 @@ func DefaultSources(d *Deps) []Source {
 	inner := []Source{
 		&unzipSource{d}, &renameSource{d}, &driveSource{d}, &megaSource{d}, &gofileSource{d},
 		&ariaSource{d}, &mirrorTGSource{d}, &mirrorSource{d},
-		&cyberdropSource{d}, &directSource{d}, &galleryDLSource{d},
+		&cyberdropSource{d}, &directSource{d}, &umdSource{d}, &galleryDLSource{d},
 	}
 	return append([]Source{newSmartSource(d, inner)}, inner...)
 }
@@ -477,6 +478,35 @@ func (s directSource) Fetch(ctx context.Context, r *Request) dl.Result {
 	return resultFromFiles(files, err)
 }
 
+type umdSource struct{ d *Deps }
+
+func (umdSource) Name() string { return "umd" }
+func (s umdSource) Match(r *Request) bool {
+	if s.d != nil && s.d.Cfg != nil && !s.d.Cfg.GetUMDEnabled() {
+		return false
+	}
+	return strings.HasPrefix(r.URL, "umd:") || r.Args.Engine == "umd" || dl.IsUMDURL(r.URL)
+}
+func (s umdSource) Fetch(ctx context.Context, r *Request) dl.Result {
+	target := strings.TrimPrefix(r.Job.URL, "umd:")
+	var chain []dl.Engine
+	if r.Args.Engine == "umd" || strings.HasPrefix(r.URL, "umd:") || dl.IsUMDPrimaryHost(r.URL) {
+		r.St.SetEngine("umd")
+		chain = []dl.Engine{dl.EngineUMD, dl.EngineGalleryDL, dl.EngineCyberdrop}
+	} else {
+		r.St.SetEngine("gallery-dl")
+		chain = []dl.Engine{dl.EngineGalleryDL, dl.EngineCyberdrop, dl.EngineUMD}
+	}
+	res, err := s.d.Runner.RunWithBackoff(ctx, target, r.Dest, dl.RunOpts{
+		UserID: r.Args.UserIDInt(), ExtraArgs: r.Args.CLIExtra(), OnProgress: r.St.Count, Procs: r.St,
+		Chain: chain, RegisterTempDir: s.d.RegisterTempDir,
+	})
+	if err != nil {
+		return fail("%v", err)
+	}
+	return res
+}
+
 type galleryDLSource struct{ d *Deps }
 
 func (galleryDLSource) Name() string        { return "gallery-dl" }
@@ -495,7 +525,7 @@ func (s galleryDLSource) Fetch(ctx context.Context, r *Request) dl.Result {
 
 func diskMonitored(s Source) bool {
 	switch s.(type) {
-	case *galleryDLSource, *cyberdropSource:
+	case *galleryDLSource, *cyberdropSource, *umdSource:
 		return true
 	}
 	if m, ok := s.(DiskMonitored); ok {

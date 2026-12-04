@@ -172,14 +172,14 @@ func commands() []tg.Command {
 		{Name: "gofile", Description: "Mirror to GoFile or download GoFile link (-tg, -uz)"},
 		{Name: "fileditch", Description: "Mirror to FileDitch (-tg, -uz)"},
 		{Name: "pixeldrain", Description: "Mirror to Pixeldrain (-tg, -uz)"},
-		{Name: "dl", Description: "Download direct HTTP link"},
+		{Name: "dl", Description: "Download URLs (auto-detects site/backend)"},
 		{Name: "aria", Description: "Download link or torrent using aria2"},
 		{Name: "tor", Description: "Download torrent or magnet link"},
 		{Name: "ts", Description: "Search torrents across indexers"},
 		{Name: "gdl", Description: "Download URLs using gallery-dl"},
 		{Name: "cdl", Description: "Download URLs using cyberdrop-dl"},
 		{Name: "mega", Description: "Download file or folder from MEGA"},
-		{Name: "cookies", Description: "Manage your cookies for gallery-dl and cyberdrop-dl"},
+		{Name: "cookies", Description: "Manage your cookies for gallery-dl, cyberdrop-dl and umd"},
 		{Name: "gd2tg", Description: "Download Google Drive link to Telegram"},
 		{Name: "unzip", Description: "Download & extract an archive"},
 		{Name: "rename", Description: "Rename media files"},
@@ -361,6 +361,14 @@ func registerLiveSettingsHooks(setMgr *settings.Manager, cfg *config.Config, mgr
 			return errors.New("must be >= 1")
 		}
 		c.MaxJobsPerChat = n
+		return nil
+	})
+	setMgr.RegisterHook("UMD_ENABLED", func(ctx context.Context, c *config.Config, key, val string) error {
+		b, err := settings.ParseBool(val)
+		if err != nil {
+			return err
+		}
+		c.SetUMDEnabled(b)
 		return nil
 	})
 	setMgr.RegisterHook("MAX_EXTRACT_BYTES", func(ctx context.Context, c *config.Config, key, val string) error {

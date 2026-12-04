@@ -718,7 +718,7 @@ func (a *App) enqueue(ctx context.Context, m *Message, target string, args dl.Ar
 }
 
 var urlPrefixes = []string{"http://", "https://", "ftp://", "magnet:", "gdrive:", "gd2tg:", "mega:", "gofile:", "gf:", "gfdl:",
-	"gf2tg:", "fpd:", "cdl:", "direct:", "torrent:", "metalink:"}
+	"gf2tg:", "fpd:", "cdl:", "direct:", "torrent:", "metalink:", "umd:"}
 
 func isURLToken(t string) bool {
 	for _, p := range urlPrefixes {
@@ -774,11 +774,18 @@ func parseFlags(toks []string) flags {
 			f.Password = strings.TrimSpace(t[strings.Index(t, "=")+1:])
 		case isURLToken(t):
 			f.URLs = append(f.URLs, t)
-		case low == "-c" || low == "--config" || low == "--config-file":
+		case low == "-c" || low == "--config" || low == "--config-file" || low == "--cookies-file" || low == "--cf":
 			if i+1 < len(toks) && !strings.HasPrefix(toks[i+1], "-") {
 				i++
 			}
-		case strings.HasPrefix(low, "-c=") || strings.HasPrefix(low, "--config=") || strings.HasPrefix(low, "--config-file="):
+		case strings.HasPrefix(low, "-c=") || strings.HasPrefix(low, "--config=") || strings.HasPrefix(low, "--config-file=") ||
+			strings.HasPrefix(low, "--cookies-file=") || strings.HasPrefix(low, "--cf=") ||
+			low == "--cookies-auto" || low == "--ca":
+		case low == "-l" || low == "--limit" || low == "--parallel" || low == "--extensions":
+			if i+1 < len(toks) && !strings.HasPrefix(toks[i+1], "-") {
+				f.Extra = append(f.Extra, t, toks[i+1])
+				i++
+			}
 		case low == "-o" || low == "--option":
 			if i+1 < len(toks) {
 				next := strings.TrimSpace(toks[i+1])

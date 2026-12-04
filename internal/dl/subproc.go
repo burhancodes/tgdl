@@ -29,6 +29,7 @@ type Engine string
 const (
 	EngineGalleryDL Engine = "gallery-dl"
 	EngineCyberdrop Engine = "cyberdrop-dl"
+	EngineUMD       Engine = "umd"
 )
 
 type Runner struct {
@@ -39,11 +40,12 @@ type Runner struct {
 func NewRunner(cfg *config.Config, keys *upload.Keys) *Runner { return &Runner{cfg: cfg, keys: keys} }
 
 type RunOpts struct {
-	UserID     int64
-	ExtraArgs  []string
-	OnProgress CountFunc
-	Procs      ProcRegistry
-	Chain      []Engine
+	UserID          int64
+	ExtraArgs       []string
+	OnProgress      CountFunc
+	Procs           ProcRegistry
+	Chain           []Engine
+	RegisterTempDir func(string) func()
 }
 
 func isFile(p string) bool { st, err := os.Stat(p); return err == nil && st.Mode().IsRegular() }
@@ -332,6 +334,9 @@ func fileSet(dir string) map[string]struct{} {
 	files, _ := fsutil.ListFiles(dir)
 	m := make(map[string]struct{}, len(files))
 	for _, f := range files {
+		if fsutil.ShouldIgnoreName(filepath.Base(f)) || fsutil.ShouldIgnorePath(f) {
+			continue
+		}
 		m[f] = struct{}{}
 	}
 	return m
@@ -459,6 +464,8 @@ func (r *Runner) Run(ctx context.Context, rawURL, dest string, o RunOpts) (Resul
 				ok, se, afterSet, err = r.runGDL(ctx, u, dest, opts, total, beforeSet)
 			case EngineCyberdrop:
 				ok, se, afterSet, err = r.runCDL(ctx, u, dest, opts, total, beforeSet)
+			case EngineUMD:
+				ok, se, afterSet, err = r.runUMD(ctx, u, dest, opts, total, beforeSet)
 			}
 			if ctx.Err() != nil {
 				return Result{}, ctx.Err()
@@ -502,7 +509,14 @@ func (r *Runner) Run(ctx context.Context, rawURL, dest string, o RunOpts) (Resul
 			o.OnProgress(total, "", u)
 		}
 	}
-	files, _ := fsutil.ListFiles(dest)
+	rawFiles, _ := fsutil.ListFiles(dest)
+	files := rawFiles[:0]
+	for _, f := range rawFiles {
+		if fsutil.ShouldIgnoreName(filepath.Base(f)) || fsutil.ShouldIgnorePath(f) {
+			continue
+		}
+		files = append(files, f)
+	}
 	fsutil.SortNatural(files)
 	res := Result{OK: len(files) > 0, Files: files, ErrorTail: lastStderr}
 	if !res.OK && toolErr != nil && res.ErrorTail == "" {

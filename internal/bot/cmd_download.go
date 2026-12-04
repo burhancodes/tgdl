@@ -33,6 +33,7 @@ var validEngines = map[string]bool{
 	"aria2":        true,
 	"gallery-dl":   true,
 	"cyberdrop-dl": true,
+	"umd":          true,
 }
 
 func (a *App) cmdHelp(ctx context.Context, u *Update) {
@@ -189,7 +190,7 @@ func (a *App) cmdDownload(preset dlPreset) HandlerFunc {
 		if f.Engine != "" {
 			eng := strings.ToLower(strings.TrimSpace(f.Engine))
 			if !validEngines[eng] {
-				a.reply(ctx, m, "Invalid engine. Choose one of: <code>direct</code>, <code>aria2</code>, <code>gallery-dl</code>, <code>cyberdrop-dl</code>.")
+				a.reply(ctx, m, "Invalid engine. Choose one of: <code>direct</code>, <code>aria2</code>, <code>gallery-dl</code>, <code>cyberdrop-dl</code>, <code>umd</code>.")
 				return
 			}
 			engine = eng

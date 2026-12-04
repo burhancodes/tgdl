@@ -374,7 +374,7 @@ func SortNaturalFileInfo(infos []FileInfo) {
 }
 
 var (
-	ignoredNames = map[string]bool{".ds_store": true, "thumbs.db": true, "desktop.ini": true}
+	ignoredNames = map[string]bool{".ds_store": true, "thumbs.db": true, "desktop.ini": true, "_cache.gob": true, "_report.md": true}
 	ignoredDirs  = map[string]bool{"__macosx": true, ".git": true, ".svn": true, ".hg": true, "$recycle.bin": true}
 	ignoredExts  = map[string]bool{".part": true, ".crdownload": true, ".torrent": true, ".aria2": true}
 )

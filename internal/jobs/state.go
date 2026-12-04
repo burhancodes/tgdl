@@ -8,6 +8,7 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/burhanverse/tgdl/internal/dl"
@@ -187,7 +188,13 @@ func (s *State) kill() {
 	p, k := s.proc, s.killer
 	s.mu.Unlock()
 	if p != nil && p.Process != nil {
-		_ = p.Process.Kill()
+		if p.SysProcAttr != nil && p.SysProcAttr.Setpgid {
+			if err := syscall.Kill(-p.Process.Pid, syscall.SIGKILL); err != nil {
+				_ = p.Process.Kill()
+			}
+		} else {
+			_ = p.Process.Kill()
+		}
 	}
 	if k != nil {
 		k()
