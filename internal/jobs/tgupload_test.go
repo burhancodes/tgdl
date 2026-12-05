@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/burhanverse/tgdl/internal/fsutil"
 	"github.com/burhanverse/tgdl/internal/pacing"
@@ -346,4 +347,250 @@ func TestTGUploader_OverflowReplies(t *testing.T) {
 	if mock9000.sentMessages[2] != "<code>"+strings.Repeat("y", 1000)+"</code>" {
 		t.Errorf("chunk 2 mismatch")
 	}
+}
+
+func TestTGUploader_ServerErrorRetriesAndSucceeds(t *testing.T) {
+	tempDir := t.TempDir()
+	filePath := filepath.Join(tempDir, "photo.png")
+	img := image.NewRGBA(image.Rect(0, 0, 50, 50))
+	f, err := os.Create(filePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := png.Encode(f, img); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+
+	var attempts atomic.Int32
+	var kinds []tg.Kind
+	mock := &mockTGClient{
+		uploadFunc: func(ctx context.Context, chatID int64, u tg.Upload) (tg.MessageRef, error) {
+			kinds = append(kinds, u.Kind)
+			if attempts.Add(1) <= 2 {
+				return tg.MessageRef{}, &tg.ServerError{Code: 500, Message: "No workers running"}
+			}
+			return tg.MessageRef{ChatID: chatID, ID: 100}, nil
+		},
+	}
+
+	lim := pacing.NewTelegramLimiter()
+	lim.SetGaps(0, 0)
+	up := newTGUploader(mock, lim, 100*1024*1024)
+	up.serverBase = 0
+
+	asDoc, err := up.Upload(context.Background(), 123, filePath, false, nil)
+	if err != nil {
+		t.Fatalf("expected success after 2 server errors, got: %v", err)
+	}
+	if asDoc {
+		t.Fatalf("expected asDoc=false, server error should not downgrade to document")
+	}
+	if attempts.Load() != 3 {
+		t.Fatalf("expected 3 attempts (1 success), got %d", attempts.Load())
+	}
+	for i, k := range kinds {
+		if k != tg.KindPhoto {
+			t.Fatalf("attempt %d downgraded kind to %v, want KindPhoto", i+1, k)
+		}
+	}
+	if up.mult() <= 1.0 {
+		t.Fatalf("expected pacing multiplier bumped above 1.0 after server errors, got %v", up.mult())
+	}
+}
+
+func TestTGUploader_ServerErrorExhaustsMaxAttempts(t *testing.T) {
+	tempDir := t.TempDir()
+	filePath := filepath.Join(tempDir, "photo.png")
+	img := image.NewRGBA(image.Rect(0, 0, 50, 50))
+	f, err := os.Create(filePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := png.Encode(f, img); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	f.Close()
+
+	var attempts atomic.Int32
+	var kinds []tg.Kind
+	mock := &mockTGClient{
+		uploadFunc: func(ctx context.Context, chatID int64, u tg.Upload) (tg.MessageRef, error) {
+			attempts.Add(1)
+			kinds = append(kinds, u.Kind)
+			return tg.MessageRef{}, &tg.ServerError{Code: 500, Message: "RPC_CALL_FAIL"}
+		},
+	}
+
+	lim := pacing.NewTelegramLimiter()
+	lim.SetGaps(0, 0)
+	up := newTGUploader(mock, lim, 100*1024*1024)
+	up.serverBase = 0
+
+	asDoc, err := up.Upload(context.Background(), 123, filePath, false, nil)
+	if err == nil {
+		t.Fatal("expected error after exhausting server error retries")
+	}
+	if asDoc {
+		t.Fatal("expected asDoc=false on exhausted server errors")
+	}
+	if attempts.Load() != maxServerAttempts {
+		t.Fatalf("expected %d attempts, got %d", maxServerAttempts, attempts.Load())
+	}
+	if _, ok := tg.IsServerError(err); !ok {
+		t.Fatalf("expected error to unwrap to tg.ServerError, got %v", err)
+	}
+	wantMsg := "Telegram server error (retried 5 times): RPC_CALL_FAIL"
+	if err.Error() != wantMsg {
+		t.Fatalf("got error %q, want %q", err.Error(), wantMsg)
+	}
+	for i, k := range kinds {
+		if k != tg.KindPhoto {
+			t.Fatalf("attempt %d downgraded kind to %v, want KindPhoto", i+1, k)
+		}
+	}
+}
+
+func TestTGUploader_BadRequestNotRetriedForDocument(t *testing.T) {
+	tempDir := t.TempDir()
+	filePath := filepath.Join(tempDir, "doc.txt")
+	if err := os.WriteFile(filePath, []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var attempts atomic.Int32
+	mock := &mockTGClient{
+		uploadFunc: func(ctx context.Context, chatID int64, u tg.Upload) (tg.MessageRef, error) {
+			attempts.Add(1)
+			return tg.MessageRef{}, &tg.BadRequestError{Message: "CHAT_ADMIN_REQUIRED"}
+		},
+	}
+
+	lim := pacing.NewTelegramLimiter()
+	lim.SetGaps(0, 0)
+	up := newTGUploader(mock, lim, 100*1024*1024)
+
+	_, err := up.Upload(context.Background(), 123, filePath, false, nil)
+	if msg, ok := tg.IsBadRequest(err); !ok || msg != "CHAT_ADMIN_REQUIRED" {
+		t.Fatalf("expected BadRequestError CHAT_ADMIN_REQUIRED, got %v", err)
+	}
+	if attempts.Load() != 1 {
+		t.Fatalf("expected 1 attempt on BadRequestError for document, got %d", attempts.Load())
+	}
+}
+
+func TestTGUploader_ServerErrorCtxCancelDuringBackoff(t *testing.T) {
+	tempDir := t.TempDir()
+	filePath := filepath.Join(tempDir, "sample.txt")
+	if err := os.WriteFile(filePath, []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var attempts atomic.Int32
+	mock := &mockTGClient{
+		uploadFunc: func(ctx context.Context, chatID int64, u tg.Upload) (tg.MessageRef, error) {
+			attempts.Add(1)
+			cancel()
+			return tg.MessageRef{}, &tg.ServerError{Code: 500, Message: "No workers running"}
+		},
+	}
+
+	lim := pacing.NewTelegramLimiter()
+	lim.SetGaps(0, 0)
+	up := newTGUploader(mock, lim, 100*1024*1024)
+	up.serverBase = 5 * time.Second
+
+	start := time.Now()
+	_, err := up.Upload(ctx, 123, filePath, false, nil)
+	elapsed := time.Since(start)
+
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if attempts.Load() != 1 {
+		t.Fatalf("expected 1 attempt before cancel during backoff, got %d", attempts.Load())
+	}
+	if elapsed > time.Second {
+		t.Fatalf("expected quick exit on ctx cancel, took %v", elapsed)
+	}
+}
+
+func TestTGUploader_AlbumServerErrorRetriesAndAmbiguousStops(t *testing.T) {
+	t.Run("album_server_error_retries_then_succeeds", func(t *testing.T) {
+		tempDir := t.TempDir()
+		f1 := filepath.Join(tempDir, "01.jpg")
+		f2 := filepath.Join(tempDir, "02.jpg")
+		_ = os.WriteFile(f1, []byte("a"), 0o600)
+		_ = os.WriteFile(f2, []byte("b"), 0o600)
+
+		var groupCalls atomic.Int32
+		var singleCalls atomic.Int32
+		mock := &mockTGClient{
+			uploadGroupFunc: func(ctx context.Context, chatID int64, items []tg.GroupItem) ([]tg.MessageRef, error) {
+				if groupCalls.Add(1) < 3 {
+					return nil, &tg.ServerError{Code: 500, Message: "RPC_CALL_FAIL"}
+				}
+				return []tg.MessageRef{{ChatID: chatID, ID: 1}, {ChatID: chatID, ID: 2}}, nil
+			},
+			uploadFunc: func(ctx context.Context, chatID int64, u tg.Upload) (tg.MessageRef, error) {
+				singleCalls.Add(1)
+				return tg.MessageRef{ChatID: chatID, ID: 3}, nil
+			},
+		}
+
+		lim := pacing.NewTelegramLimiter()
+		lim.SetGaps(0, 0)
+		up := newTGUploader(mock, lim, 100*1024*1024)
+		up.serverBase = 0
+
+		_, err := up.UploadGroup(context.Background(), 123, []string{f1, f2}, false, nil)
+		if err != nil {
+			t.Fatalf("expected album retry to succeed, got %v", err)
+		}
+		if groupCalls.Load() != 3 {
+			t.Fatalf("expected 3 album attempts, got %d", groupCalls.Load())
+		}
+		if singleCalls.Load() != 0 {
+			t.Fatalf("expected 0 single fallback calls, got %d", singleCalls.Load())
+		}
+	})
+
+	t.Run("album_ambiguous_does_not_retry_or_fallback", func(t *testing.T) {
+		tempDir := t.TempDir()
+		f1 := filepath.Join(tempDir, "01.jpg")
+		f2 := filepath.Join(tempDir, "02.jpg")
+		_ = os.WriteFile(f1, []byte("a"), 0o600)
+		_ = os.WriteFile(f2, []byte("b"), 0o600)
+
+		var groupCalls atomic.Int32
+		var singleCalls atomic.Int32
+		mock := &mockTGClient{
+			uploadGroupFunc: func(ctx context.Context, chatID int64, items []tg.GroupItem) ([]tg.MessageRef, error) {
+				groupCalls.Add(1)
+				return nil, tg.ErrAmbiguousUpload
+			},
+			uploadFunc: func(ctx context.Context, chatID int64, u tg.Upload) (tg.MessageRef, error) {
+				singleCalls.Add(1)
+				return tg.MessageRef{ChatID: chatID, ID: 3}, nil
+			},
+		}
+
+		lim := pacing.NewTelegramLimiter()
+		lim.SetGaps(0, 0)
+		up := newTGUploader(mock, lim, 100*1024*1024)
+		up.serverBase = 0
+
+		_, err := up.UploadGroup(context.Background(), 123, []string{f1, f2}, false, nil)
+		if !errors.Is(err, tg.ErrAmbiguousUpload) {
+			t.Fatalf("expected ErrAmbiguousUpload, got %v", err)
+		}
+		if groupCalls.Load() != 1 || singleCalls.Load() != 0 {
+			t.Fatalf("expected 1 group call and 0 single calls, got %d / %d", groupCalls.Load(), singleCalls.Load())
+		}
+	})
 }

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -61,7 +62,7 @@ func (m *Manager) uploadStage(st *State) {
 		files := readyFiles(st, track, done)
 		if len(files) == 0 {
 			if done {
-				return
+				break
 			}
 			if err := pacing.Sleep(st.ctx, pollInterval); err != nil {
 				return
@@ -85,6 +86,7 @@ func (m *Manager) uploadStage(st *State) {
 			}
 		}
 	}
+	m.retryTransientSkips(st)
 }
 
 func (m *Manager) uploadSplitGroup(st *State, files []string) {
@@ -108,8 +110,21 @@ func (m *Manager) uploadSplitGroup(st *State, files []string) {
 		st.endUpload(rel)
 		if err != nil {
 			if !st.isUploaded(rel) {
-				st.addSkip(filepath.Base(f), "error: "+err.Error())
+				fn := st.FileName(f)
+				reason, se, attempts := classifyUploadError(err)
+				st.addSkipWithKey(rel, fn.Display, reason)
 				st.markFailed(rel)
+				if se != nil {
+					st.addTransientSkip(transientSkip{
+						Path:     f,
+						Root:     st.Dest,
+						Key:      rel,
+						Name:     fn.Display,
+						FileName: fn,
+						Attempts: attempts,
+						Message:  se.Message,
+					})
+				}
 			}
 			continue
 		}
@@ -305,12 +320,22 @@ func (m *Manager) processFile(st *State, root, f string, nested bool) bool {
 			return false
 		}
 		slog.Error("upload failed", "job", job.ID, "file", name, "err", err)
-		reason := "error: " + err.Error()
-		if errors.Is(err, ErrTooLarge) {
-			reason = "too large"
-		}
-		st.addSkip(name, reason)
+		reason, se, attempts := classifyUploadError(err)
+		st.addSkipWithKey(key, fn.Display, reason)
 		st.markFailed(key)
+		if se != nil {
+			st.addTransientSkip(transientSkip{
+				Path:     f,
+				Root:     root,
+				Key:      key,
+				Name:     fn.Display,
+				FileName: fn,
+				Attempts: attempts,
+				Message:  se.Message,
+			})
+		}
+		sent, skipped := st.counts()
+		_ = m.d.Store.UpdateProgress(context.Background(), job.ID, store2(sent, skipped))
 		m.pace(st)
 		return false
 	}
@@ -380,7 +405,7 @@ func (m *Manager) handleArchive(st *State, f, rel, key string, unzipJob bool) (s
 				m.processFile(st, st.Extract, ef, true)
 			}
 		}
-		if st.ctx.Err() == nil {
+		if st.ctx.Err() == nil && !st.hasTransientSkipsInDir(extractDir) {
 			_ = os.RemoveAll(extractDir)
 		}
 		return nil
@@ -746,6 +771,101 @@ func (m *Manager) mirrorFile(st *State, path string) MirrorRecord {
 	wg.Wait()
 
 	return rec
+}
+
+func classifyUploadError(err error) (string, *tg.ServerError, int) {
+	if errors.Is(err, ErrTooLarge) {
+		return "too large", nil, 0
+	}
+	var sre *serverRetryError
+	if errors.As(err, &sre) {
+		return formatServerSkipReason(sre.err.Message, sre.attempts), sre.err, sre.attempts
+	}
+	if se, ok := tg.IsServerError(err); ok {
+		return formatServerSkipReason(se.Message, 1), se, 1
+	}
+	return "error: " + err.Error(), nil, 0
+}
+
+func formatRetryFailure(err error, prevAttempts int) string {
+	var sre *serverRetryError
+	if errors.As(err, &sre) {
+		return formatServerSkipReason(sre.err.Message, prevAttempts+sre.attempts)
+	}
+	if se, ok := tg.IsServerError(err); ok {
+		return formatServerSkipReason(se.Message, prevAttempts+1)
+	}
+	if errors.Is(err, ErrTooLarge) {
+		return "too large"
+	}
+	return "error: " + err.Error()
+}
+
+func (m *Manager) diskGuardOK() bool {
+	if m.d == nil || m.d.Cfg == nil || m.d.Cfg.MinFreeDiskBytes <= 0 {
+		return true
+	}
+	free, err := fsutil.FreeDiskSpace(m.d.Cfg.DownloadsDir())
+	if err != nil {
+		return true
+	}
+	return int64(free) >= m.d.Cfg.MinFreeDiskBytes
+}
+
+func (m *Manager) retryTransientSkips(st *State) {
+	cands := st.takeTransientSkips()
+	if len(cands) == 0 || st.ctx.Err() != nil {
+		return
+	}
+	if !m.diskGuardOK() {
+		slog.Warn("skipping transient retry pass due to low disk space", "job", st.Job().ID)
+		return
+	}
+	if m.retryCooldown > 0 {
+		if err := pacing.Sleep(st.ctx, m.retryCooldown); err != nil {
+			return
+		}
+	}
+	sort.SliceStable(cands, func(i, j int) bool {
+		return fsutil.NaturalPathLess(cands[i].Path, cands[j].Path)
+	})
+	job := st.Job()
+	for _, cand := range cands {
+		if st.ctx.Err() != nil {
+			return
+		}
+		if !m.diskGuardOK() {
+			slog.Warn("stopping transient retry pass due to low disk space", "job", job.ID)
+			return
+		}
+		if _, err := os.Stat(cand.Path); err != nil {
+			continue
+		}
+		if err := m.ulSem.Acquire(st.ctx, 1); err != nil {
+			return
+		}
+		st.beginUpload(cand.Key, cand.Name)
+		asDoc, err := m.up.UploadSingleAttempt(st.ctx, job.ChatID, cand.Path, st.asDocFlag(), st.UploadProgress, cand.FileName)
+		m.ulSem.Release(1)
+		st.endUpload(cand.Key)
+		st.setAsDoc(asDoc)
+		if err != nil {
+			if st.ctx.Err() != nil {
+				return
+			}
+			slog.Warn("transient retry failed", "job", job.ID, "file", cand.Name, "err", err)
+			st.updateSkipByKey(cand.Key, formatRetryFailure(err, cand.Attempts))
+			sent, skipped := st.counts()
+			_ = m.d.Store.UpdateProgress(context.Background(), job.ID, store2(sent, skipped))
+			m.pace(st)
+			continue
+		}
+		st.removeSkipByKey(cand.Key)
+		st.clearFailed(cand.Key)
+		st.addLateRetry(cand.Name)
+		m.afterUpload(st, cand.Path, cand.Key)
+		m.pace(st)
+	}
 }
 
 func store2(sent, skipped int) store.Update {

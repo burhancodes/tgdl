@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -19,7 +20,21 @@ import (
 	"github.com/burhanverse/tgdl/internal/upload"
 )
 
-type Skip struct{ Name, Reason string }
+type Skip struct {
+	Name   string
+	Reason string
+	key    string
+}
+
+type transientSkip struct {
+	Path     string
+	Root     string
+	Key      string
+	Name     string
+	FileName fsutil.FileName
+	Attempts int
+	Message  string
+}
 
 type MirrorRecord struct {
 	File   string
@@ -75,29 +90,31 @@ type State struct {
 	renameTotal  int
 	renamedList  []string
 
-	currentUpload string
-	followUpSent  bool
-	uploadPct     float64
-	uploadSpeed   float64
-	upSpeedAt     time.Time
-	upSpeedB      int64
-	sent          int
-	totalFiles    int
-	skipped       []Skip
-	uploaded      map[string]struct{}
-	uploading     map[string]struct{}
-	failed        map[string]struct{}
-	splitParts    map[string]struct{}
-	sessionCount  int
-	asDoc         bool
-	pdLinks       []archiveLink
-	hosts         map[string]status.HostState
-	hostOrder     []string
-	mirrorLabels  map[string]string
-	mirrors       []MirrorRecord
-	webMirrorDone bool
-	mirrorWG      sync.WaitGroup
-	maxBytes      int64
+	currentUpload  string
+	followUpSent   bool
+	uploadPct      float64
+	uploadSpeed    float64
+	upSpeedAt      time.Time
+	upSpeedB       int64
+	sent           int
+	totalFiles     int
+	skipped        []Skip
+	transientSkips []transientSkip
+	lateRetried    []string
+	uploaded       map[string]struct{}
+	uploading      map[string]struct{}
+	failed         map[string]struct{}
+	splitParts     map[string]struct{}
+	sessionCount   int
+	asDoc          bool
+	pdLinks        []archiveLink
+	hosts          map[string]status.HostState
+	hostOrder      []string
+	mirrorLabels   map[string]string
+	mirrors        []MirrorRecord
+	webMirrorDone  bool
+	mirrorWG       sync.WaitGroup
+	maxBytes       int64
 
 	downloadResult dl.Result
 	cancelled      atomic.Bool
@@ -301,7 +318,8 @@ func (s *State) isUploaded(rel string) bool {
 	_, ok := s.uploaded[rel]
 	return ok
 }
-func (s *State) markFailed(rel string) { s.mu.Lock(); s.failed[rel] = struct{}{}; s.mu.Unlock() }
+func (s *State) markFailed(rel string)  { s.mu.Lock(); s.failed[rel] = struct{}{}; s.mu.Unlock() }
+func (s *State) clearFailed(rel string) { s.mu.Lock(); delete(s.failed, rel); s.mu.Unlock() }
 func (s *State) beginUpload(rel, name string) {
 	s.mu.Lock()
 	s.uploading[rel], s.currentUpload = struct{}{}, name
@@ -320,8 +338,90 @@ func (s *State) endUpload(rel string) {
 }
 func (s *State) addSkip(name, why string) {
 	s.mu.Lock()
-	s.skipped = append(s.skipped, Skip{name, why})
+	s.skipped = append(s.skipped, Skip{Name: name, Reason: why})
 	s.mu.Unlock()
+}
+
+func (s *State) addSkipWithKey(key, name, why string) {
+	s.mu.Lock()
+	s.skipped = append(s.skipped, Skip{Name: name, Reason: why, key: key})
+	s.mu.Unlock()
+}
+
+func (s *State) removeSkipByKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, sk := range s.skipped {
+		if sk.key == key {
+			s.skipped = append(s.skipped[:i], s.skipped[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+func (s *State) updateSkipByKey(key, why string) {
+	if key == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.skipped {
+		if s.skipped[i].key == key {
+			s.skipped[i].Reason = why
+			return
+		}
+	}
+}
+
+func (s *State) addTransientSkip(ts transientSkip) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.transientSkips) >= 10000 {
+		return
+	}
+	for i := range s.transientSkips {
+		if s.transientSkips[i].Key == ts.Key {
+			s.transientSkips[i] = ts
+			return
+		}
+	}
+	s.transientSkips = append(s.transientSkips, ts)
+}
+
+func (s *State) takeTransientSkips() []transientSkip {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := append([]transientSkip(nil), s.transientSkips...)
+	s.transientSkips = nil
+	return out
+}
+
+func (s *State) hasTransientSkipsInDir(dir string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, ts := range s.transientSkips {
+		rel, err := filepath.Rel(dir, ts.Path)
+		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *State) addLateRetry(name string) {
+	s.mu.Lock()
+	s.lateRetried = append(s.lateRetried, name)
+	s.mu.Unlock()
+}
+
+func (s *State) lateRetries() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.lateRetried...)
 }
 func (s *State) incSent() int { s.mu.Lock(); defer s.mu.Unlock(); s.sent++; return s.sent }
 func (s *State) counts() (sent, skipped int) {

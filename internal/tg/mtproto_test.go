@@ -216,29 +216,129 @@ func TestExtractMessageIDs(t *testing.T) {
 func TestMapError(t *testing.T) {
 	m := &MTProto{}
 
-	flood := &tgerr.Error{
-		Code:    420,
-		Message: "FLOOD_WAIT_35",
-	}
-	err := m.mapError(flood)
-	secs, ok := IsFlood(err)
-	if !ok || secs != 35 {
-		t.Fatalf("expected flood wait 35, got secs=%d, ok=%v", secs, ok)
+	tests := []struct {
+		name        string
+		in          error
+		wantFlood   int
+		wantBadReq  string
+		wantServer  *ServerError
+		wantSameErr bool
+	}{
+		{
+			name:      "flood_wait_35",
+			in:        &tgerr.Error{Code: 420, Message: "FLOOD_WAIT_35"},
+			wantFlood: 35,
+		},
+		{
+			name:      "flood_wait_5",
+			in:        &tgerr.Error{Code: 420, Message: "FLOOD_WAIT_5"},
+			wantFlood: 5,
+		},
+		{
+			name:       "rpc_call_fail_500",
+			in:         &tgerr.Error{Code: 500, Message: "RPC_CALL_FAIL", Type: "RPC_CALL_FAIL"},
+			wantServer: &ServerError{Code: 500, Message: "RPC_CALL_FAIL"},
+		},
+		{
+			name:       "no_workers_running_500",
+			in:         &tgerr.Error{Code: 500, Message: "No workers running"},
+			wantServer: &ServerError{Code: 500, Message: "No workers running"},
+		},
+		{
+			name:       "no_workers_running_400",
+			in:         &tgerr.Error{Code: 400, Message: "No workers running"},
+			wantServer: &ServerError{Code: 400, Message: "No workers running"},
+		},
+		{
+			name:       "internal_500",
+			in:         &tgerr.Error{Code: 500, Message: "INTERNAL"},
+			wantServer: &ServerError{Code: 500, Message: "INTERNAL"},
+		},
+		{
+			name:       "interdc_call_error",
+			in:         &tgerr.Error{Code: 500, Message: "INTERDC_2_CALL_ERROR"},
+			wantServer: &ServerError{Code: 500, Message: "INTERDC_2_CALL_ERROR"},
+		},
+		{
+			name:       "rpc_mcget_fail",
+			in:         &tgerr.Error{Code: 500, Message: "RPC_MCGET_FAIL"},
+			wantServer: &ServerError{Code: 500, Message: "RPC_MCGET_FAIL"},
+		},
+		{
+			name:       "worker_busy_too_long_retry",
+			in:         &tgerr.Error{Code: 500, Message: "WORKER_BUSY_TOO_LONG_RETRY"},
+			wantServer: &ServerError{Code: 500, Message: "WORKER_BUSY_TOO_LONG_RETRY"},
+		},
+		{
+			name:       "timeout",
+			in:         &tgerr.Error{Code: 500, Message: "TIMEOUT"},
+			wantServer: &ServerError{Code: 500, Message: "TIMEOUT"},
+		},
+		{
+			name:       "unknown_503",
+			in:         &tgerr.Error{Code: 503, Message: "SERVICE_UNAVAILABLE"},
+			wantServer: &ServerError{Code: 503, Message: "SERVICE_UNAVAILABLE"},
+		},
+		{
+			name:       "photo_invalid_dimensions_400",
+			in:         &tgerr.Error{Code: 400, Message: "PHOTO_INVALID_DIMENSIONS"},
+			wantBadReq: "PHOTO_INVALID_DIMENSIONS",
+		},
+		{
+			name:       "chat_admin_required_400",
+			in:         &tgerr.Error{Code: 400, Message: "CHAT_ADMIN_REQUIRED"},
+			wantBadReq: "CHAT_ADMIN_REQUIRED",
+		},
+		{
+			name:        "non_rpc_error",
+			in:          errors.New("io timeout"),
+			wantSameErr: true,
+		},
 	}
 
-	badReq := &tgerr.Error{
-		Code:    400,
-		Message: "CHAT_ADMIN_REQUIRED",
-	}
-	err2 := m.mapError(badReq)
-	msg, ok := IsBadRequest(err2)
-	if !ok || msg != "CHAT_ADMIN_REQUIRED" {
-		t.Fatalf("expected bad request CHAT_ADMIN_REQUIRED, got msg=%s, ok=%v", msg, ok)
-	}
-
-	stdErr := errors.New("io timeout")
-	if m.mapError(stdErr) != stdErr {
-		t.Fatal("expected standard error to remain untouched")
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := m.mapError(tc.in)
+			if tc.wantSameErr {
+				if got != tc.in {
+					t.Fatalf("expected standard error to remain untouched, got %v", got)
+				}
+				return
+			}
+			if tc.wantFlood > 0 {
+				secs, ok := IsFlood(got)
+				if !ok || secs != tc.wantFlood {
+					t.Fatalf("expected flood wait %d, got secs=%d ok=%v err=%v", tc.wantFlood, secs, ok, got)
+				}
+				if _, isSrv := IsServerError(got); isSrv {
+					t.Fatalf("flood error should not be ServerError")
+				}
+				if _, isBad := IsBadRequest(got); isBad {
+					t.Fatalf("flood error should not be BadRequestError")
+				}
+				return
+			}
+			if tc.wantServer != nil {
+				se, ok := IsServerError(got)
+				if !ok {
+					t.Fatalf("expected ServerError, got %T (%v)", got, got)
+				}
+				if se.Code != tc.wantServer.Code || se.Message != tc.wantServer.Message {
+					t.Fatalf("got ServerError{%d, %q}, want {%d, %q}", se.Code, se.Message, tc.wantServer.Code, tc.wantServer.Message)
+				}
+				if _, isBad := IsBadRequest(got); isBad {
+					t.Fatalf("ServerError must not match IsBadRequest")
+				}
+				return
+			}
+			msg, ok := IsBadRequest(got)
+			if !ok || msg != tc.wantBadReq {
+				t.Fatalf("expected bad request %q, got msg=%q ok=%v err=%v", tc.wantBadReq, msg, ok, got)
+			}
+			if _, isSrv := IsServerError(got); isSrv {
+				t.Fatalf("BadRequestError must not match IsServerError")
+			}
+		})
 	}
 }
 

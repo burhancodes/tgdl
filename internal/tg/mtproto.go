@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -338,6 +339,44 @@ func (m *MTProto) GetMessage(ctx context.Context, chatID int64, msgID int) (tg.M
 	return msgs[0], e, nil
 }
 
+var interDCCallErrRE = regexp.MustCompile(`^INTERDC_[A-Z0-9]+_CALL_ERROR\b`)
+
+func hasTransientTokenPrefix(up, token string) bool {
+	if up == token {
+		return true
+	}
+	return strings.HasPrefix(up, token+":") || strings.HasPrefix(up, token+" ")
+}
+
+func isTransientServerMessage(msg string) bool {
+	up := strings.ToUpper(strings.TrimSpace(msg))
+	if up == "" {
+		return false
+	}
+	if strings.Contains(up, "NO WORKERS RUNNING") {
+		return true
+	}
+	if interDCCallErrRE.MatchString(up) {
+		return true
+	}
+	for _, tok := range []string{"RPC_CALL_FAIL", "INTERNAL", "RPC_MCGET_FAIL", "WORKER_BUSY_TOO_LONG_RETRY"} {
+		if hasTransientTokenPrefix(up, tok) {
+			return true
+		}
+	}
+	return up == "TIMEOUT" || strings.HasPrefix(up, "TIMEOUT:") || strings.HasPrefix(up, "TIMEOUT ") || strings.HasPrefix(up, "TIMEOUT_")
+}
+
+func isTransientServerRPC(rpcErr *tgerr.Error) bool {
+	if rpcErr == nil {
+		return false
+	}
+	if rpcErr.Code >= 500 {
+		return true
+	}
+	return isTransientServerMessage(rpcErr.Message) || isTransientServerMessage(rpcErr.Type)
+}
+
 func (m *MTProto) mapError(err error) error {
 	if err == nil {
 		return nil
@@ -350,6 +389,9 @@ func (m *MTProto) mapError(err error) error {
 		if strings.HasPrefix(rpcErr.Message, "FLOOD_WAIT_") {
 			secs, _ := strconv.Atoi(strings.TrimPrefix(rpcErr.Message, "FLOOD_WAIT_"))
 			return &FloodError{Seconds: secs}
+		}
+		if isTransientServerRPC(rpcErr) {
+			return &ServerError{Code: rpcErr.Code, Message: rpcErr.Message}
 		}
 		return &BadRequestError{Message: rpcErr.Message}
 	}

@@ -33,6 +33,8 @@ type Manager struct {
 	ulSem    *ResizableSemaphore
 	heavySem *ResizableSemaphore
 
+	retryCooldown time.Duration
+
 	mu        sync.Mutex
 	states    map[string]*State
 	activeTmp sync.Map
@@ -59,11 +61,12 @@ func NewManager(d *Deps, lim *pacing.TelegramLimiter) *Manager {
 	d.HeavySem = hs
 	m := &Manager{
 		d: d, lim: lim,
-		up:       newTGUploader(d.TG, lim, d.Cfg.UploadLimit(), d.Cfg.AlbumMaxTotalBytes),
-		dlSem:    NewResizableSemaphore(mcDL),
-		ulSem:    NewResizableSemaphore(mcUL),
-		heavySem: hs,
-		states:   map[string]*State{},
+		up:            newTGUploader(d.TG, lim, d.Cfg.UploadLimit(), d.Cfg.AlbumMaxTotalBytes),
+		dlSem:         NewResizableSemaphore(mcDL),
+		ulSem:         NewResizableSemaphore(mcUL),
+		heavySem:      hs,
+		retryCooldown: 10 * time.Second,
+		states:        map[string]*State{},
 	}
 	d.RegisterTempDir = m.RegisterTempDir
 	m.sources = DefaultSources(d)
@@ -900,6 +903,12 @@ func (m *Manager) summary(st *State, sent, skipped int) string {
 					fmt.Fprintf(&b, "\n• %s: %s", h.Name(), status.Esc(e))
 				}
 			}
+		}
+	}
+	if late := st.lateRetries(); len(late) > 0 {
+		fmt.Fprintf(&b, "\n\n<b>Retried &amp; sent late (%d)</b>", len(late))
+		for _, name := range late {
+			fmt.Fprintf(&b, "\n• %s", status.Code(name))
 		}
 	}
 	if sk := st.skips(); len(sk) > 0 {

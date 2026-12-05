@@ -92,6 +92,18 @@ type BadRequestError struct{ Message string }
 
 func (e *BadRequestError) Error() string { return "telegram bad request: " + e.Message }
 
+type ServerError struct {
+	Code    int
+	Message string
+}
+
+func (e *ServerError) Error() string {
+	if e.Code > 0 {
+		return fmt.Sprintf("telegram server error (%d): %s", e.Code, e.Message)
+	}
+	return "telegram server error: " + e.Message
+}
+
 func IsFlood(err error) (int, bool) {
 	var fe *FloodError
 	if errors.As(err, &fe) {
@@ -106,6 +118,14 @@ func IsBadRequest(err error) (string, bool) {
 		return be.Message, true
 	}
 	return "", false
+}
+
+func IsServerError(err error) (*ServerError, bool) {
+	var se *ServerError
+	if errors.As(err, &se) {
+		return se, true
+	}
+	return nil, false
 }
 
 var ErrAmbiguousUpload = errors.New("telegram upload failed after request body was sent; state ambiguous")

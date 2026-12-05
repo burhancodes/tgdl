@@ -67,6 +67,7 @@ func TestNoComments(t *testing.T) {
 		"internal/jobs/pipeline.go",
 		"internal/jobs/pipeline_archive_test.go",
 		"internal/jobs/pipeline_mirror_test.go",
+		"internal/jobs/pipeline_retry_test.go",
 		"internal/jobs/rename_test.go",
 		"internal/jobs/semaphore.go",
 		"internal/jobs/semaphore_test.go",

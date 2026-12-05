@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -27,11 +28,37 @@ var (
 	groupKeyRE   = regexp.MustCompile(`(?i)^(.+?)(?:(?:_part|\.part)\d+\.[^.]+$|\.0*\d+$)`)
 )
 
+const (
+	maxRegularAttempts    = 3
+	maxServerAttempts     = 5
+	maxAlbumServerRetries = 3
+)
+
+type serverRetryError struct {
+	err      *tg.ServerError
+	attempts int
+}
+
+func (e *serverRetryError) Error() string {
+	return formatServerSkipReason(e.err.Message, e.attempts)
+}
+
+func (e *serverRetryError) Unwrap() error { return e.err }
+
+func formatServerSkipReason(msg string, attempts int) string {
+	if attempts == 1 {
+		return fmt.Sprintf("Telegram server error (retried 1 time): %s", msg)
+	}
+	return fmt.Sprintf("Telegram server error (retried %d times): %s", attempts, msg)
+}
+
 type tgUploader struct {
 	tg            tg.Client
 	lim           *pacing.TelegramLimiter
 	limit         int64
 	albumMaxBytes int64
+	sleepFn       func(context.Context, time.Duration) error
+	serverBase    time.Duration
 
 	mu         sync.Mutex
 	multiplier float64
@@ -42,7 +69,44 @@ func newTGUploader(c tg.Client, lim *pacing.TelegramLimiter, limit int64, albumM
 	if len(albumMaxBytes) > 0 && albumMaxBytes[0] > 0 {
 		ab = albumMaxBytes[0]
 	}
-	return &tgUploader{tg: c, lim: lim, limit: limit, albumMaxBytes: ab, multiplier: 1}
+	return &tgUploader{
+		tg:            c,
+		lim:           lim,
+		limit:         limit,
+		albumMaxBytes: ab,
+		sleepFn:       pacing.Sleep,
+		serverBase:    2 * time.Second,
+		multiplier:    1,
+	}
+}
+
+func (u *tgUploader) sleep(ctx context.Context, d time.Duration) error {
+	if u.sleepFn != nil {
+		return u.sleepFn(ctx, d)
+	}
+	return pacing.Sleep(ctx, d)
+}
+
+func (u *tgUploader) serverBackoff(attempt int) time.Duration {
+	if u.serverBase <= 0 {
+		return 0
+	}
+	shift := attempt - 1
+	if shift < 0 {
+		shift = 0
+	}
+	if shift > 4 {
+		shift = 4
+	}
+	capDur := u.serverBase << shift
+	if capDur > 30*time.Second {
+		capDur = 30 * time.Second
+	}
+	half := capDur / 2
+	if half <= 0 {
+		return capDur
+	}
+	return half + time.Duration(rand.Int64N(int64(half)+1))
 }
 
 func (u *tgUploader) bump(delta float64) {
@@ -104,6 +168,14 @@ func (u *tgUploader) sendOverflowReplies(ctx context.Context, chatID int64, repl
 type UploadResult struct{ AsDoc bool }
 
 func (u *tgUploader) Upload(ctx context.Context, chatID int64, path string, asDoc bool, progress tg.ProgressFunc, optFileName ...fsutil.FileName) (bool, error) {
+	return u.uploadWithMaxServerAttempts(ctx, chatID, path, asDoc, progress, maxServerAttempts, optFileName...)
+}
+
+func (u *tgUploader) UploadSingleAttempt(ctx context.Context, chatID int64, path string, asDoc bool, progress tg.ProgressFunc, optFileName ...fsutil.FileName) (bool, error) {
+	return u.uploadWithMaxServerAttempts(ctx, chatID, path, asDoc, progress, 1, optFileName...)
+}
+
+func (u *tgUploader) uploadWithMaxServerAttempts(ctx context.Context, chatID int64, path string, asDoc bool, progress tg.ProgressFunc, maxSrvAttempts int, optFileName ...fsutil.FileName) (bool, error) {
 	st, err := os.Stat(path)
 	if err != nil {
 		return asDoc, err
@@ -135,17 +207,17 @@ func (u *tgUploader) Upload(ctx context.Context, chatID int64, path string, asDo
 		fn = fsutil.NewFileName(filepath.Base(path))
 	}
 
+	if maxSrvAttempts < 1 {
+		maxSrvAttempts = 1
+	}
+
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
-		if attempt > 0 {
-			if err := pacing.Sleep(ctx, time.Duration(2<<attempt)*time.Second); err != nil {
-				return asDoc, err
-			}
-		}
-		var err error
-		asDoc, err = u.uploadOnce(ctx, chatID, path, asDoc, progress, fn)
+	regularAttempts := 0
+	serverAttempts := 0
+	for {
+		nextAsDoc, err := u.uploadOnce(ctx, chatID, path, asDoc, progress, fn)
 		if err == nil {
-			return asDoc, nil
+			return nextAsDoc, nil
 		}
 		if ctx.Err() != nil {
 			return asDoc, ctx.Err()
@@ -154,13 +226,32 @@ func (u *tgUploader) Upload(ctx context.Context, chatID int64, path string, asDo
 			slog.Warn("upload failed after body was fully sent; not retrying to avoid duplicates", "file", filepath.Base(path), "err", err)
 			return asDoc, err
 		}
-		lastErr = err
 		if _, bad := tg.IsBadRequest(err); bad {
-			break
+			return nextAsDoc, err
 		}
-		slog.Warn("upload attempt failed", "file", filepath.Base(path), "attempt", attempt+1, "err", err)
+		if se, ok := tg.IsServerError(err); ok {
+			serverAttempts++
+			u.bump(0.25)
+			lastErr = &serverRetryError{err: se, attempts: serverAttempts}
+			slog.Warn("telegram server error during upload", "file", filepath.Base(path), "attempt", serverAttempts, "max_attempts", maxSrvAttempts, "err", err)
+			if serverAttempts >= maxSrvAttempts {
+				return asDoc, lastErr
+			}
+			if serr := u.sleep(ctx, u.serverBackoff(serverAttempts)); serr != nil {
+				return asDoc, serr
+			}
+			continue
+		}
+		regularAttempts++
+		lastErr = err
+		slog.Warn("upload attempt failed", "file", filepath.Base(path), "attempt", regularAttempts, "err", err)
+		if regularAttempts >= maxRegularAttempts {
+			return asDoc, lastErr
+		}
+		if serr := u.sleep(ctx, time.Duration(2<<regularAttempts)*time.Second); serr != nil {
+			return asDoc, serr
+		}
 	}
-	return asDoc, lastErr
 }
 
 func (u *tgUploader) uploadOnce(ctx context.Context, chatID int64, path string, asDoc bool, progress tg.ProgressFunc, fn fsutil.FileName) (bool, error) {
@@ -244,7 +335,7 @@ func (u *tgUploader) uploadOnce(ctx context.Context, chatID int64, path string, 
 			}
 			continue
 		}
-		if msg, ok := tg.IsBadRequest(err); ok && !force {
+		if msg, ok := tg.IsBadRequest(err); ok && !force && up.Kind != tg.KindDocument {
 			slog.Warn("bad request during upload; retrying as document", "file", filepath.Base(path), "err", msg)
 			low := strings.ToLower(msg)
 			if strings.Contains(low, "photo") || strings.Contains(low, "image") || strings.Contains(low, "media_invalid") || strings.Contains(low, "too big") || strings.Contains(low, "size") {
@@ -399,31 +490,51 @@ func (u *tgUploader) UploadGroupWithNames(ctx context.Context, chatID int64, fil
 			}
 		}
 
-		if err := u.lim.AcquireUpload(ctx, chatID); err != nil {
-			return asDoc, err
-		}
-		refs, err := u.tg.UploadGroup(ctx, chatID, items)
-		u.lim.RecordUploadDone(chatID)
-		if secs, ok := tg.IsFlood(err); ok {
-			u.lim.NotifyFloodWait(secs, chatID)
-			waitDur := time.Duration(secs)*time.Second + 2*time.Second
-			if secs == 0 {
-				waitDur = 0
-			}
-			if e := pacing.Sleep(ctx, waitDur); e != nil {
-				return asDoc, e
-			}
-			if err := u.lim.AcquireUpload(ctx, chatID); err != nil {
-				return asDoc, err
+		var refs []tg.MessageRef
+		var err error
+		floodRetried := false
+		serverAttempts := 0
+		for {
+			if aerr := u.lim.AcquireUpload(ctx, chatID); aerr != nil {
+				return asDoc, aerr
 			}
 			refs, err = u.tg.UploadGroup(ctx, chatID, items)
 			u.lim.RecordUploadDone(chatID)
-		}
-		if err != nil {
+			if err == nil {
+				break
+			}
+			if ctx.Err() != nil {
+				return asDoc, ctx.Err()
+			}
 			if errors.Is(err, tg.ErrAmbiguousUpload) {
 				slog.Warn("album upload failed after body was fully sent; not falling back to single uploads", "err", err)
 				return asDoc, err
 			}
+			if secs, ok := tg.IsFlood(err); ok && !floodRetried {
+				floodRetried = true
+				u.lim.NotifyFloodWait(secs, chatID)
+				waitDur := time.Duration(secs)*time.Second + 2*time.Second
+				if secs == 0 {
+					waitDur = 0
+				}
+				if e := u.sleep(ctx, waitDur); e != nil {
+					return asDoc, e
+				}
+				continue
+			}
+			if _, ok := tg.IsServerError(err); ok {
+				serverAttempts++
+				u.bump(0.25)
+				if serverAttempts < maxAlbumServerRetries {
+					if e := u.sleep(ctx, u.serverBackoff(serverAttempts)); e != nil {
+						return asDoc, e
+					}
+					continue
+				}
+			}
+			break
+		}
+		if err != nil {
 			slog.Warn("album upload failed; falling back to single uploads", "err", err)
 			for k, f := range batchFiles {
 				var e error
