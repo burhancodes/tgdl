@@ -35,6 +35,7 @@ Key design changes from the Python version:
 * **One cancellation model.** Every job has a `context.Context`; cancel kills subprocesses,
   aria2 GIDs and HTTP streams through it.
 * **No engine recursion.** The gallery-dl ⇄ cyberdrop-dl fallback is an ordered chain per URL.
+* **Auto-calibrated Disk Governor.** Streaming downloads automatically throttle or pause when disk headroom drops and resume as uploads drain, with live read-only status in `/status`. See [docs/disk-governor.md](docs/disk-governor.md).
 * **SSRF protection at dial time**, covering redirects, DNS rebinding, HLS segments.
 * **Zip-slip / tar traversal protection** in extraction; passwords never echoed to chat.
 * Status card rendering is a pure function of a `Snapshot` (`internal/status`), unit-tested.

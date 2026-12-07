@@ -1,6 +1,3 @@
-// Package mega downloads public MEGA file and folder links. It implements the
-// public-link protocol directly (no account required): key derivation,
-// AES-CBC attribute decryption and AES-CTR content decryption.
 package mega
 
 import (
@@ -24,13 +21,13 @@ import (
 	"time"
 
 	"github.com/burhanverse/tgdl/internal/config"
+	"github.com/burhanverse/tgdl/internal/diskgov"
 	"github.com/burhanverse/tgdl/internal/fsutil"
 	"github.com/burhanverse/tgdl/internal/pacing"
 )
 
 const apiURL = "https://g.api.mega.co.nz/cs"
 
-// IsMegaURL reports whether s is a MEGA link.
 func IsMegaURL(s string) bool {
 	s = strings.TrimSpace(s)
 	if strings.HasPrefix(s, "mega:") {
@@ -44,7 +41,6 @@ func IsMegaURL(s string) bool {
 	return false
 }
 
-// ProgressFunc reports cumulative bytes, speed (B/s), and the current file.
 type ProgressFunc func(downloaded int64, speed float64, filename string)
 
 type link struct {
@@ -99,8 +95,6 @@ func parseLink(raw string) (*link, error) {
 	}
 	return nil, fmt.Errorf("unrecognised MEGA link format: %q", raw)
 }
-
-// ---- crypto --------------------------------------------------------------
 
 func fileKey(k []byte) (aesKey, nonce []byte, err error) {
 	if len(k) != 32 {
@@ -163,13 +157,13 @@ func attrName(key []byte, enc string) (string, error) {
 	return a.N, nil
 }
 
-// ---- API -----------------------------------------------------------------
-
-// Downloader downloads public MEGA links.
 type Downloader struct {
-	cfg      *config.Config
-	http     *http.Client
-	Progress ProgressFunc
+	cfg       *config.Config
+	http      *http.Client
+	Progress  ProgressFunc
+	Gate      diskgov.Gate
+	OnSkip    func(name, reason string)
+	Preflight bool
 
 	total int64
 	start time.Time
@@ -199,8 +193,8 @@ func (d *Downloader) api(ctx context.Context, folder string, req any, out any) e
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
 		resp.Body.Close()
 		var code int
-		if json.Unmarshal(raw, &code) == nil { // bare error integer
-			if code == -3 { // EAGAIN
+		if json.Unmarshal(raw, &code) == nil {
+			if code == -3 {
 				if err := pacing.Sleep(ctx, time.Duration(1<<attempt)*250*time.Millisecond); err != nil {
 					return err
 				}
@@ -262,7 +256,6 @@ type fileNode struct {
 	name        string
 }
 
-// DownloadLinks downloads each link (JSON array / whitespace list / single).
 func (d *Downloader) DownloadLinks(ctx context.Context, raw, dest string) ([]string, error) {
 	if err := os.MkdirAll(dest, 0o755); err != nil {
 		return nil, err
@@ -390,7 +383,6 @@ func (d *Downloader) downloadFolder(ctx context.Context, l *link, dest string) e
 		}
 		return x.name
 	}
-	// inSelection reports whether handle h is the selected node or lives beneath it.
 	inSelection := func(h string) bool {
 		if l.selected == "" {
 			return true
@@ -463,6 +455,24 @@ func sortNodes(f []fileNode) {
 }
 
 func (d *Downloader) fetch(ctx context.Context, dlURL string, key32 []byte, out string, size int64) error {
+	name := filepath.Base(out)
+	if d.Gate != nil {
+		if size > 0 {
+			if d.Preflight {
+				if err := d.Gate.CheckPreflight(size, false); err != nil {
+					return err
+				}
+			} else if err := d.Gate.CheckIncoming(size); err != nil {
+				if d.OnSkip != nil {
+					d.OnSkip(name, err.Error())
+				}
+				return err
+			}
+		}
+		if err := d.Gate.Wait(ctx); err != nil {
+			return err
+		}
+	}
 	aesKey, nonce, err := fileKey(key32)
 	if err != nil {
 		return err
@@ -495,16 +505,28 @@ func (d *Downloader) fetch(ctx context.Context, dlURL string, key32 []byte, out 
 	if err != nil {
 		return err
 	}
-	name := filepath.Base(out)
-	thr := pacing.NewThrottler(pacing.ParseSpeedLimit(d.cfg.GlobalSpeedLimit))
+	var baseLimit int64
+	if d.cfg != nil {
+		baseLimit = pacing.ParseSpeedLimit(d.cfg.GlobalSpeedLimit)
+	}
+	thr := pacing.NewThrottler(baseLimit)
 	buf := make([]byte, 1<<20)
 	fail := func(e error) error { _ = f.Close(); _ = os.Remove(part); return e }
 	for {
+		if d.Gate != nil {
+			if err := d.Gate.Wait(ctx); err != nil {
+				return fail(err)
+			}
+			thr.SetRate(diskgov.EffectiveRate(baseLimit, d.Gate.ThrottleRate()))
+		}
 		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
 			stream.XORKeyStream(buf[:n], buf[:n])
 			if _, werr := f.Write(buf[:n]); werr != nil {
 				return fail(werr)
+			}
+			if d.Gate != nil {
+				d.Gate.RecordDownloaded(int64(n))
 			}
 			if terr := thr.Consume(ctx, n); terr != nil {
 				return fail(terr)

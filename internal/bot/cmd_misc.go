@@ -10,26 +10,47 @@ import (
 	"time"
 
 	"github.com/burhanverse/tgdl/internal/dl"
+	"github.com/burhanverse/tgdl/internal/status"
 	"github.com/burhanverse/tgdl/internal/store"
 	"github.com/burhanverse/tgdl/internal/tg"
 	"github.com/burhanverse/tgdl/internal/torrent"
 )
 
+func (a *App) diskStatusBlock() string {
+	if a.mgr == nil || a.mgr.Governor() == nil {
+		return ""
+	}
+	ds := a.mgr.DiskStatus()
+	headroom := max(int64(0), ds.HeadroomBytes)
+	return fmt.Sprintf("<b>Disk Governor</b>\n<blockquote>• <b>Mode</b>: <code>%s</code>\n• <b>Headroom</b>: <code>%s</code>\n• <b>Backlog</b>: <code>%s</code></blockquote>",
+		esc(ds.Mode.String()),
+		esc(status.Size(float64(headroom))),
+		esc(status.Size(float64(ds.BacklogBytes))),
+	)
+}
+
 func (a *App) statusText(chatFilter int64) string {
 	states := a.mgr.Running(chatFilter)
+	diskBlock := a.diskStatusBlock()
 	if len(states) == 0 {
+		if diskBlock != "" {
+			return "No active tasks.\n\n" + diskBlock
+		}
 		return "No active tasks."
 	}
 	var parts []string
 	total := 0
 	for _, st := range states {
 		card := a.mgr.Render(st)
-		if total+len(card) > 3600 {
+		if total+len(card) > 3400 {
 			parts = append(parts, fmt.Sprintf("…and %d more task(s)", len(states)-len(parts)))
 			break
 		}
 		total += len(card)
 		parts = append(parts, card)
+	}
+	if diskBlock != "" {
+		parts = append(parts, diskBlock)
 	}
 	return strings.Join(parts, "\n\n")
 }

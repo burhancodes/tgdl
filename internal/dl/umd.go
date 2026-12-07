@@ -21,6 +21,7 @@ import (
 
 	"github.com/burhanverse/tgdl/internal/archive"
 	"github.com/burhanverse/tgdl/internal/config"
+	"github.com/burhanverse/tgdl/internal/diskgov"
 )
 
 var umdPrimaryHosts = []string{
@@ -242,7 +243,7 @@ func openPTY() (*os.File, *os.File, error) {
 	return master, slave, nil
 }
 
-func runUMDProc(ctx context.Context, cmd *exec.Cmd, procs ProcRegistry, onLine func(string)) (int, string, string, error) {
+func runUMDProc(ctx context.Context, cmd *exec.Cmd, procs ProcRegistry, gate diskgov.Gate, onLine func(string)) (int, string, string, error) {
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
 		return 0, "", "", err
@@ -272,17 +273,15 @@ func runUMDProc(ctx context.Context, cmd *exec.Cmd, procs ProcRegistry, onLine f
 		procs.Register(cmd)
 		defer procs.Unregister()
 	}
+	stopGate := watchSubprocGate(ctx, cmd, gate)
+	defer stopGate()
 
 	stop := make(chan struct{})
 	defer close(stop)
 	go func() {
 		select {
 		case <-ctx.Done():
-			if cmd.Process != nil {
-				if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
-					_ = cmd.Process.Kill()
-				}
-			}
+			killProcessGroup(cmd)
 		case <-stop:
 		}
 	}()
@@ -371,7 +370,7 @@ func (r *Runner) runUMD(ctx context.Context, targetURL, dest string, o RunOpts, 
 
 	var mu sync.Mutex
 	var fatalErrs []string
-	code, outTail, errTail, err := runUMDProc(ctx, cmd, o.Procs, func(line string) {
+	code, outTail, errTail, err := runUMDProc(ctx, cmd, o.Procs, o.Gate, func(line string) {
 		if strings.Contains(line, "🧨") {
 			mu.Lock()
 			fatalErrs = append(fatalErrs, strings.TrimSpace(strings.TrimPrefix(line, "🧨")))

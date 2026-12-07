@@ -37,6 +37,11 @@ type Snapshot struct {
 	Seeders, Peers int
 	IsTorrent      bool
 
+	DiskMode        string
+	DiskBacklog     int64
+	DiskThrottleBps int64
+	DiskResumed     bool
+
 	Converting  bool
 	ConvertFile string
 	Archiving   bool
@@ -113,6 +118,20 @@ func Job(s Snapshot) string {
 		kv(&b, "Speed", Code(Size(s.Speed)+"/s"))
 		if s.IsTorrent {
 			kv(&b, "Swarm", Code(fmt.Sprintf("Seeders: %d | Leechers: %d", s.Seeders, s.Peers)))
+		}
+		switch s.DiskMode {
+		case "paused":
+			kv(&b, "Disk", Code(fmt.Sprintf("Paused: waiting for uploads to free disk (backlog %s)", Size(float64(s.DiskBacklog)))))
+		case "throttled":
+			if s.DiskThrottleBps > 0 {
+				kv(&b, "Disk", Code(fmt.Sprintf("Throttled (%s/s, backlog %s)", Size(float64(s.DiskThrottleBps)), Size(float64(s.DiskBacklog)))))
+			} else {
+				kv(&b, "Disk", Code(fmt.Sprintf("Throttled (backlog %s)", Size(float64(s.DiskBacklog)))))
+			}
+		default:
+			if s.DiskResumed {
+				kv(&b, "Disk", Code("Resumed"))
+			}
 		}
 		if s.CurrentFile != "" {
 			nameRow(&b, "Current", s.CurrentFile)

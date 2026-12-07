@@ -3,12 +3,15 @@ package bot
 import (
 	"context"
 	"reflect"
+	"strings"
 	"testing"
 
 	gotdtg "github.com/gotd/td/tg"
 
 	"github.com/burhanverse/tgdl/internal/auth"
 	"github.com/burhanverse/tgdl/internal/config"
+	"github.com/burhanverse/tgdl/internal/jobs"
+	"github.com/burhanverse/tgdl/internal/pacing"
 	"github.com/burhanverse/tgdl/internal/tg"
 )
 
@@ -494,5 +497,23 @@ func TestConvertMessage_ServiceMessage(t *testing.T) {
 	updLeave := app.convertMessage(context.Background(), leaveSvc, gotdtg.Entities{})
 	if updLeave == nil || updLeave.Message == nil || !updLeave.Message.LeftChatMember {
 		t.Fatalf("expected LeftChatMember to be true, got %+v", updLeave)
+	}
+}
+
+func TestStatusText_IncludesDiskGovernor(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		DataDir:          dir,
+		MinFreeDiskBytes: 1024,
+	}
+	lim := pacing.NewTelegramLimiter()
+	mgr := jobs.NewManager(&jobs.Deps{Cfg: cfg}, lim)
+	app := &App{mgr: mgr}
+
+	got := app.statusText(0)
+	for _, want := range []string{"Disk Governor", "Mode", "Headroom", "Backlog", "running"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("statusText missing %q:\n%s", want, got)
+		}
 	}
 }

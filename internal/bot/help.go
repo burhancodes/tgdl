@@ -5,17 +5,19 @@ import "github.com/burhanverse/tgdl/internal/tg"
 var helpPages = map[string]string{
 	"main": "<b>tgdl</b> — download from almost anywhere and upload to Telegram.\n\n" +
 		"Quick start: send <code>/dl &lt;url…&gt;</code> (aliases: <code>/d</code>, <code>/get</code>) with any mix of HTTP/HLS, GoFile, MEGA, Google Drive, magnet/.torrent, or gallery links.\n" +
-		"Use /status to watch jobs and /cancel to stop them.",
+		"Use /status to watch jobs and the disk governor state, and /cancel to stop them.",
 	"dl": "<b>Smart Downloads</b>\n" +
 		"• <code>/dl [-e engine] [-m] [-to hosts] [-tg] [-uz] [-p pass] &lt;url…&gt;</code> (aliases: <code>/d</code>, <code>/get</code>) — auto-detects the backend per URL, including mixed batches and replied <code>.txt</code> / <code>.torrent</code> / <code>.metalink</code> files\n" +
 		"• <code>-e &lt;direct|aria2|gallery-dl|cyberdrop-dl|umd&gt;</code> — force a specific engine (also supports aria2 flags like <code>-c</code>, <code>-s</code>, <code>--select</code>, <code>--out</code>, <code>--opt k=v</code>)\n" +
 		"• <code>/m [-to hosts] [-tg] [-uz]</code> — mirror to enabled hosts (or specific with <code>-to gofile,pd</code>)\n" +
 		"• <code>/gofile</code>, <code>/fileditch</code>, <code>/pixeldrain</code> — mirror to a specific host (<code>/gofile</code> downloads if given a GoFile link)\n" +
 		"• Legacy presets still work: <code>/direct</code>, <code>/gdl</code>, <code>/cdl</code>, <code>/mega</code>, <code>/gd2tg</code>, <code>/gfdl</code>, <code>/tor</code>, <code>/aria</code>.\n" +
+		"• Streaming downloads automatically throttle or pause when disk headroom gets low and resume as uploads drain.\n" +
 		"Flags: <code>-m</code> mirror, <code>-to</code> select hosts, <code>-tg</code> also upload to Telegram, <code>-uz</code> extract archives, <code>-p</code> archive password.",
 	"tor": "<b>Torrents &amp; aria2</b>\n" +
 		"• <code>/dl &lt;magnet | .torrent URL&gt;</code> (or reply to a <code>.torrent</code> / <code>.metalink</code> file) — auto-routes to aria2\n" +
 		"• <code>/dl -e aria2 &lt;url&gt; [-c N] [-s N] [--select N] [--cookie 'K=V'] [--out NAME] [--opt k=v]</code>\n" +
+		"• Large torrents are pre-flight checked against free disk; use <code>--select</code> to download a subset of files.\n" +
 		"• Legacy aliases: <code>/tor</code>, <code>/aria</code>\n" +
 		"• <code>/ts [-p provider] [-t type] &lt;query&gt;</code> — search torrent indexers",
 	"unzip": "<b>Archives</b>\n" +

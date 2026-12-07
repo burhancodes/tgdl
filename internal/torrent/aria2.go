@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/burhanverse/tgdl/internal/config"
+	"github.com/burhanverse/tgdl/internal/diskgov"
 	"github.com/burhanverse/tgdl/internal/dl"
 	"github.com/burhanverse/tgdl/internal/fsutil"
 	"github.com/burhanverse/tgdl/internal/pacing"
@@ -198,12 +199,13 @@ func (a *Aria2) Start(ctx context.Context) error {
 		if _, err := a.call(ctx, port, "aria2.getVersion", nil); err == nil {
 			return nil
 		}
+		if err := pacing.Sleep(ctx, 200*time.Millisecond); err != nil {
+			return err
+		}
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
 		case <-exited:
 			return errors.New("aria2c exited during startup")
-		case <-time.After(200 * time.Millisecond):
+		default:
 		}
 	}
 	return errors.New("aria2c RPC did not become ready")
@@ -362,7 +364,21 @@ func (h *Handle) Kill() {
 	}
 }
 
+func (a *Aria2) Pause(ctx context.Context, gid string) error {
+	_, err := a.rpc(ctx, "aria2.pause", gid)
+	return err
+}
+
+func (a *Aria2) Unpause(ctx context.Context, gid string) error {
+	_, err := a.rpc(ctx, "aria2.unpause", gid)
+	return err
+}
+
 func (a *Aria2) Download(ctx context.Context, target, destDir string, opts map[string]any, onProgress ProgressFunc) dl.Result {
+	return a.DownloadWithGate(ctx, target, destDir, opts, onProgress, nil, false)
+}
+
+func (a *Aria2) DownloadWithGate(ctx context.Context, target, destDir string, opts map[string]any, onProgress ProgressFunc, gate diskgov.Gate, waitAll bool) dl.Result {
 	if err := a.Start(ctx); err != nil {
 		return dl.Result{ErrorTail: "aria2c RPC daemon is not running: " + err.Error()}
 	}
@@ -398,6 +414,14 @@ func (a *Aria2) Download(ctx context.Context, target, destDir string, opts map[s
 		if rerr != nil {
 			return dl.Result{ErrorTail: fmt.Sprintf("torrent file not readable: %v", rerr)}
 		}
+		if gate != nil {
+			selectSpec, _ := opts["select-file"].(string)
+			if totalSize := TorrentTotalSize(b, selectSpec); totalSize > 0 {
+				if perr := gate.CheckPreflight(totalSize, true); perr != nil {
+					return dl.Result{ErrorTail: perr.Error()}
+				}
+			}
+		}
 		raw, err = a.rpc(ctx, "aria2.addTorrent", base64.StdEncoding.EncodeToString(b), []string{}, rpcOpts)
 	} else if isMetalinkFile {
 		p := strings.TrimPrefix(target, "metalink:")
@@ -420,6 +444,16 @@ func (a *Aria2) Download(ctx context.Context, target, destDir string, opts map[s
 	if json.Unmarshal(raw, &gid) != nil || gid == "" {
 		return dl.Result{ErrorTail: "aria2c daemon did not return a GID."}
 	}
+	paused := false
+	var pauseStarted time.Time
+	var pauseCooldownUntil time.Time
+	var appliedThrottle int64
+	cfgSpeedLimit := ""
+	if a.cfg != nil {
+		cfgSpeedLimit = a.cfg.GlobalSpeedLimit
+	}
+	baseLimit := pacing.ParseSpeedLimit(cfgSpeedLimit)
+
 	h := &Handle{a: a, gid: gid}
 	defer func() {
 		c, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -427,6 +461,12 @@ func (a *Aria2) Download(ctx context.Context, target, destDir string, opts map[s
 		h.mu.Lock()
 		g := h.gid
 		h.mu.Unlock()
+		if paused {
+			_ = a.Unpause(c, g)
+		}
+		if appliedThrottle > 0 {
+			_ = a.ChangeGlobalSpeedLimit(c, cfgSpeedLimit)
+		}
 		_, _ = a.rpc(c, "aria2.removeDownloadResult", g)
 	}()
 
@@ -440,6 +480,8 @@ func (a *Aria2) Download(ctx context.Context, target, destDir string, opts map[s
 		}
 	}()
 
+	preflightCheckedGID := ""
+	var lastCompleted int64
 	lastActive := time.Now()
 	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()
@@ -464,6 +506,7 @@ func (a *Aria2) Download(ctx context.Context, target, destDir string, opts map[s
 			h.mu.Lock()
 			h.gid = st.FollowedBy[0]
 			h.mu.Unlock()
+			lastCompleted = 0
 			continue
 		}
 		switch st.Status {
@@ -475,7 +518,59 @@ func (a *Aria2) Download(ctx context.Context, target, destDir string, opts map[s
 			return dl.Result{ErrorTail: "download removed"}
 		}
 
+		if gate != nil && (isBT || waitAll) && st.TotalLength > 0 && preflightCheckedGID != cur {
+			preflightCheckedGID = cur
+			if perr := gate.CheckPreflight(st.TotalLength, isBT); perr != nil {
+				h.Kill()
+				return dl.Result{ErrorTail: perr.Error()}
+			}
+		}
+
 		completed, total, speed := st.CompletedLength, st.TotalLength, st.DownloadSpeed
+		if gate != nil && completed > lastCompleted {
+			gate.RecordDownloaded(completed - lastCompleted)
+			lastCompleted = completed
+		}
+
+		if gate != nil && !isBT && !waitAll {
+			mode := gate.Mode()
+			now := time.Now()
+			if mode == diskgov.ModePause {
+				if !paused && now.After(pauseCooldownUntil) {
+					if perr := a.Pause(ctx, cur); perr == nil {
+						paused = true
+						pauseStarted = now
+					}
+				} else if paused && now.Sub(pauseStarted) >= gate.MaxPause(false) {
+					if uerr := a.Unpause(ctx, cur); uerr == nil {
+						paused = false
+						pauseCooldownUntil = now.Add(15 * time.Second)
+					}
+				}
+				if paused {
+					lastActive = now
+				}
+			} else {
+				if paused {
+					if uerr := a.Unpause(ctx, cur); uerr == nil {
+						paused = false
+					}
+				}
+				effRate := int64(0)
+				if mode == diskgov.ModeThrottle {
+					effRate = diskgov.EffectiveRate(baseLimit, gate.ThrottleRate())
+				}
+				if effRate != appliedThrottle {
+					if effRate > 0 {
+						_ = a.ChangeGlobalSpeedLimit(ctx, strconv.FormatInt(effRate, 10))
+					} else {
+						_ = a.ChangeGlobalSpeedLimit(ctx, cfgSpeedLimit)
+					}
+					appliedThrottle = effRate
+				}
+			}
+		}
+
 		seeders, conns := st.NumSeeders, st.Connections
 		pct := 0.0
 		if total > 0 {

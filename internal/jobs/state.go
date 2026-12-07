@@ -2,7 +2,6 @@ package jobs
 
 import (
 	"context"
-	"fmt"
 	"os/exec"
 	"path/filepath"
 	"sort"
@@ -12,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/burhanverse/tgdl/internal/diskgov"
 	"github.com/burhanverse/tgdl/internal/dl"
 	"github.com/burhanverse/tgdl/internal/fsutil"
 	"github.com/burhanverse/tgdl/internal/status"
@@ -114,7 +114,13 @@ type State struct {
 	mirrors        []MirrorRecord
 	webMirrorDone  bool
 	mirrorWG       sync.WaitGroup
-	maxBytes       int64
+
+	diskGate         diskgov.Gate
+	diskMonitored    bool
+	diskMode         string
+	diskBacklog      int64
+	diskThrottleBps  int64
+	diskResumedUntil time.Time
 
 	downloadResult dl.Result
 	cancelled      atomic.Bool
@@ -128,19 +134,44 @@ type State struct {
 	fileNames map[string]fsutil.FileName
 }
 
-func (s *State) SetMaxBytes(b int64) {
+func (s *State) setGate(g diskgov.Gate) {
 	s.mu.Lock()
-	s.maxBytes = b
+	s.diskGate = g
 	s.mu.Unlock()
 }
 
-func (s *State) checkMaxBytesLocked(current int64) {
-	if s.maxBytes > 0 && current > s.maxBytes {
-		if s.fatal == "" {
-			s.fatal = fmt.Sprintf("Job exceeded maximum allowed download size of %d bytes", s.maxBytes)
-		}
-		s.cancel()
+func (s *State) gate() diskgov.Gate {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.diskGate
+}
+
+func (s *State) setDiskMonitored(v bool) {
+	s.mu.Lock()
+	s.diskMonitored = v
+	s.mu.Unlock()
+}
+
+func (s *State) isDiskMonitored() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.diskMonitored
+}
+
+func (s *State) setDiskState(mode diskgov.Mode, backlog, throttleBps int64) {
+	modeStr := mode.String()
+	s.mu.Lock()
+	prev := s.diskMode
+	s.diskMode = modeStr
+	s.diskBacklog = backlog
+	s.diskThrottleBps = throttleBps
+	if mode == diskgov.ModeRun && (prev == "paused" || prev == "throttled") {
+		s.diskResumedUntil = time.Now().Add(15 * time.Second)
+	} else if mode != diskgov.ModeRun {
+		s.diskResumedUntil = time.Time{}
 	}
+	s.mu.Unlock()
+	s.Poke()
 }
 
 type archiveLink struct{ Name, URL string }
@@ -206,6 +237,7 @@ func (s *State) kill() {
 	s.mu.Unlock()
 	if p != nil && p.Process != nil {
 		if p.SysProcAttr != nil && p.SysProcAttr.Setpgid {
+			_ = syscall.Kill(-p.Process.Pid, syscall.SIGCONT)
 			if err := syscall.Kill(-p.Process.Pid, syscall.SIGKILL); err != nil {
 				_ = p.Process.Kill()
 			}
@@ -224,7 +256,6 @@ func (s *State) SetTorrent(v bool)     { s.mu.Lock(); s.isTorrent = v; s.mu.Unlo
 func (s *State) Bytes(p dl.Progress) {
 	s.mu.Lock()
 	s.downloaded = p.Current
-	s.checkMaxBytesLocked(p.Current)
 	if p.Total > 0 {
 		s.expected = p.Total
 		s.determinate = true
@@ -241,7 +272,6 @@ func (s *State) Bytes(p dl.Progress) {
 func (s *State) SpeedBytes(downloaded int64, speed float64, file string) {
 	s.mu.Lock()
 	s.downloaded, s.speed = downloaded, speed
-	s.checkMaxBytesLocked(downloaded)
 	if file != "" {
 		s.currentFile = file
 	}
@@ -262,7 +292,6 @@ func (s *State) Count(n int, file, _ string) {
 func (s *State) Aria(pct float64, completed, speed int64, seeders, conns int, name string) {
 	s.mu.Lock()
 	s.determinate, s.pct, s.downloaded, s.speed = true, pct, completed, float64(speed)
-	s.checkMaxBytesLocked(completed)
 	s.seeders, s.peers = seeders, conns
 	if name != "" {
 		s.currentFile = name
@@ -299,7 +328,6 @@ func (s *State) smoothSpeedLocked(cur int64) {
 func (s *State) observeDisk(size int64, currentFile string) {
 	s.mu.Lock()
 	s.downloaded = size
-	s.checkMaxBytesLocked(size)
 	s.smoothSpeedLocked(size)
 	if currentFile != "" {
 		s.currentFile = currentFile
@@ -536,7 +564,9 @@ func (s *State) Snapshot(job *store.Job, showStats bool) status.Snapshot {
 		Downloaded: s.downloaded + s.deletedBytes, Expected: s.expected, Speed: s.speed,
 		CurrentFile: s.currentFile, FileCount: s.fileCount, TorrentName: s.torrentName,
 		Seeders: s.seeders, Peers: s.peers, IsTorrent: s.isTorrent,
-		Converting: s.converting, ConvertFile: s.convertFile, Archiving: s.archiving, ArchiveFmt: s.archiveFmt,
+		DiskMode: s.diskMode, DiskBacklog: s.diskBacklog, DiskThrottleBps: s.diskThrottleBps,
+		DiskResumed: !s.diskResumedUntil.IsZero() && time.Now().Before(s.diskResumedUntil),
+		Converting:  s.converting, ConvertFile: s.convertFile, Archiving: s.archiving, ArchiveFmt: s.archiveFmt,
 		IsRename: s.isRename, RenameScheme: s.renameScheme,
 		RenameCurOld: s.renameCurOld, RenameCurNew: s.renameCurNew,
 		RenameDone: s.renameDone, RenameTotal: s.renameTotal,

@@ -157,7 +157,17 @@ func (s *smartSource) Fetch(ctx context.Context, r *Request) dl.Result {
 		if ctx.Err() != nil {
 			return fail("cancelled")
 		}
-		if cfg != nil && cfg.MinFreeDiskBytes > 0 {
+		if r.Gate != nil {
+			if err := r.Gate.Wait(ctx); err != nil {
+				return fail("cancelled")
+			}
+			if err := r.Gate.CheckHardFloor(); err != nil {
+				if r.St != nil {
+					r.St.setFatal(err.Error())
+				}
+				return fail("%s", err.Error())
+			}
+		} else if cfg != nil && cfg.MinFreeDiskBytes > 0 {
 			if free, err := fsutil.FreeDiskSpace(cfg.DownloadsDir()); err == nil && int64(free) < cfg.MinFreeDiskBytes {
 				errMsg := fmt.Sprintf("free disk space below minimum limit (%s < %s)",
 					status.Size(float64(free)), status.Size(float64(cfg.MinFreeDiskBytes)))
@@ -181,22 +191,23 @@ func (s *smartSource) Fetch(ctx context.Context, r *Request) dl.Result {
 		jobCopy := *r.Job
 		jobCopy.URL = target
 		subReq := &Request{
-			Job:  &jobCopy,
-			Args: r.Args,
-			URL:  dl.FirstURL(target),
-			Dest: subDest,
-			St:   r.St,
+			Job:     &jobCopy,
+			Args:    r.Args,
+			URL:     dl.FirstURL(target),
+			Dest:    subDest,
+			St:      r.St,
+			Gate:    r.Gate,
+			WaitAll: r.WaitAll,
 		}
 		subSrc := pickSource(s.inner, subReq)
 
-		stopMon := func() {}
-		if diskMonitored(subSrc) && cfg != nil && r.St != nil {
-			monCtx, cancelMon := context.WithCancel(ctx)
-			go monitorDisk(monCtx, cfg, r.St)
-			stopMon = cancelMon
+		if r.St != nil {
+			r.St.setDiskMonitored(diskMonitored(subSrc))
 		}
 		res := subSrc.Fetch(ctx, subReq)
-		stopMon()
+		if r.St != nil {
+			r.St.setDiskMonitored(false)
+		}
 
 		if ctx.Err() != nil {
 			return fail("cancelled")

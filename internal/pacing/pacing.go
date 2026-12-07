@@ -1,4 +1,3 @@
-// Package pacing implements rate limiting, throttling and backoff helpers.
 package pacing
 
 import (
@@ -14,10 +13,8 @@ import (
 
 var rateLimitRE = regexp.MustCompile(`(?i)\b(429|403|too many requests|rate.?limit|temporarily blocked|forbidden|quota exceeded|retry after|cloudflare|turnstile)\b`)
 
-// LooksRateLimited reports whether tool output suggests upstream throttling.
 func LooksRateLimited(text string) bool { return text != "" && rateLimitRE.MatchString(text) }
 
-// Backoff is exponential backoff with full jitter.
 type Backoff struct {
 	Base        time.Duration
 	Multiplier  float64
@@ -33,7 +30,6 @@ func NewBackoff(base time.Duration, mult float64, maxAttempts int) *Backoff {
 func (b *Backoff) Reset()          { b.attempt = 0 }
 func (b *Backoff) Exhausted() bool { return b.attempt >= b.MaxAttempts }
 
-// Next returns a jittered delay in [0, min(MaxDelay, Base*Multiplier^attempt)].
 func (b *Backoff) Next() time.Duration {
 	d := float64(b.Base) * math.Pow(b.Multiplier, float64(b.attempt))
 	if d > float64(b.MaxDelay) {
@@ -43,7 +39,6 @@ func (b *Backoff) Next() time.Duration {
 	return time.Duration(rand.Float64() * d)
 }
 
-// Sleep waits for d or until ctx is done.
 func Sleep(ctx context.Context, d time.Duration) error {
 	if d <= 0 {
 		return ctx.Err()
@@ -58,7 +53,6 @@ func Sleep(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// RandomDelay sleeps for a uniformly random duration in [min, max].
 func RandomDelay(ctx context.Context, min, max time.Duration, multiplier float64) error {
 	if max < min {
 		max = min
@@ -67,27 +61,24 @@ func RandomDelay(ctx context.Context, min, max time.Duration, multiplier float64
 	return Sleep(ctx, time.Duration(float64(d)*multiplier))
 }
 
-// ---- Telegram rate limiter ---------------------------------------------
-
 const (
 	staleAfter         = 24 * time.Hour
 	perUploadGap       = 4 * time.Second
 	defaultChatGap     = 3 * time.Second
 	defaultGlobalOPS   = 30.0
 	chatWindowDuration = 60 * time.Second
-	maxCallsPerWindow  = 18 // Telegram allows 20 msgs/min per chat; keep safety buffer of 2
+	maxCallsPerWindow  = 18
 )
 
 type chatState struct {
-	mu          sync.Mutex // serialises pacing within a chat
+	mu          sync.Mutex
 	lastCall    time.Time
 	lastUpload  time.Time
 	floodUntil  time.Time
 	lastTouched time.Time
-	history     []time.Time // timestamps of recent calls within chatWindowDuration
+	history     []time.Time
 }
 
-// TelegramLimiter enforces global and per-chat pacing plus FloodWait penalties.
 type TelegramLimiter struct {
 	mu          sync.Mutex
 	chats       map[int64]*chatState
@@ -122,7 +113,6 @@ func (l *TelegramLimiter) chat(id int64) *chatState {
 	return c
 }
 
-// Acquire blocks until a call to chatID is allowed.
 func (l *TelegramLimiter) Acquire(ctx context.Context, chatID int64) error {
 	l.mu.Lock()
 	gf := l.globalFlood
@@ -133,7 +123,6 @@ func (l *TelegramLimiter) Acquire(ctx context.Context, chatID int64) error {
 		}
 	}
 
-	// Global pacing: reserve the next slot under the lock, sleep outside it.
 	l.mu.Lock()
 	slot := l.globalLast.Add(time.Duration(float64(time.Second) / l.globalOPS))
 	if slot.Before(time.Now()) {
@@ -155,7 +144,6 @@ func (l *TelegramLimiter) Acquire(ctx context.Context, chatID int64) error {
 
 	for {
 		now := time.Now()
-		// 1. Check chat flood wait
 		if w := c.floodUntil.Sub(now); w > 0 {
 			c.mu.Unlock()
 			err := Sleep(ctx, w)
@@ -166,7 +154,6 @@ func (l *TelegramLimiter) Acquire(ctx context.Context, chatID int64) error {
 			continue
 		}
 
-		// 2. Check per-chat gap
 		if w := l.chatGap - now.Sub(c.lastCall); w > 0 {
 			c.mu.Unlock()
 			err := Sleep(ctx, w)
@@ -177,7 +164,6 @@ func (l *TelegramLimiter) Acquire(ctx context.Context, chatID int64) error {
 			continue
 		}
 
-		// 3. Sliding window check (max calls per 60s)
 		cutoff := now.Add(-l.windowDur)
 		i := 0
 		for i < len(c.history) && c.history[i].Before(cutoff) {
@@ -211,7 +197,6 @@ func (l *TelegramLimiter) Acquire(ctx context.Context, chatID int64) error {
 	return nil
 }
 
-// SetGaps overrides the per-chat call gap and upload gap (useful for testing).
 func (l *TelegramLimiter) SetGaps(chatGap, uploadGap time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -223,7 +208,13 @@ func (l *TelegramLimiter) SetGaps(chatGap, uploadGap time.Duration) {
 	}
 }
 
-// AcquireUpload applies the stricter upload spacing on top of Acquire.
+func (l *TelegramLimiter) SetWindow(maxCalls int, windowDur time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.maxCalls = maxCalls
+	l.windowDur = windowDur
+}
+
 func (l *TelegramLimiter) AcquireUpload(ctx context.Context, chatID int64) error {
 	if err := l.Acquire(ctx, chatID); err != nil {
 		return err
@@ -260,7 +251,6 @@ func (l *TelegramLimiter) AcquireUpload(ctx context.Context, chatID int64) error
 	return nil
 }
 
-// InFlood reports whether the chat (or global bot API) is currently in a flood wait penalty.
 func (l *TelegramLimiter) InFlood(chatID int64) bool {
 	l.mu.Lock()
 	gf := l.globalFlood
@@ -282,7 +272,6 @@ func (l *TelegramLimiter) InFlood(chatID int64) bool {
 	return time.Now().Before(c.floodUntil)
 }
 
-// RecordCallDone updates the completion timestamp of a Telegram API call.
 func (l *TelegramLimiter) RecordCallDone(chatID int64) {
 	if chatID == 0 {
 		return
@@ -297,7 +286,6 @@ func (l *TelegramLimiter) RecordCallDone(chatID int64) {
 	c.mu.Unlock()
 }
 
-// RecordUploadDone updates the completion timestamp of an upload operation.
 func (l *TelegramLimiter) RecordUploadDone(chatID int64) {
 	if chatID == 0 {
 		return
@@ -315,7 +303,6 @@ func (l *TelegramLimiter) RecordUploadDone(chatID int64) {
 	c.mu.Unlock()
 }
 
-// NotifyFloodWait registers a penalty. chatID == 0 applies globally.
 func (l *TelegramLimiter) NotifyFloodWait(seconds int, chatID int64) {
 	margin := 2 * time.Second
 	if seconds == 0 {
@@ -338,7 +325,6 @@ func (l *TelegramLimiter) NotifyFloodWait(seconds int, chatID int64) {
 	c.mu.Unlock()
 }
 
-// Sweep evicts state for chats idle beyond the staleness threshold.
 func (l *TelegramLimiter) Sweep(active map[int64]bool) int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -354,7 +340,6 @@ func (l *TelegramLimiter) Sweep(active map[int64]bool) int {
 	return n
 }
 
-// RunSweeper periodically evicts stale chats until ctx is cancelled.
 func (l *TelegramLimiter) RunSweeper(ctx context.Context, active func() map[int64]bool) {
 	t := time.NewTicker(time.Hour)
 	defer t.Stop()
@@ -368,8 +353,6 @@ func (l *TelegramLimiter) RunSweeper(ctx context.Context, active func() map[int6
 	}
 }
 
-// ---- Download throttling ------------------------------------------------
-
 var speedRE = regexp.MustCompile(`^\s*([0-9]+(?:\.[0-9]+)?)\s*([a-zA-Z]*)\s*$`)
 
 var speedUnits = map[string]float64{
@@ -379,8 +362,6 @@ var speedUnits = map[string]float64{
 	"g": 1 << 30, "gb": 1 << 30, "gib": 1 << 30,
 }
 
-// ParseSpeedLimit parses "20M", "500K", "1.5M", "1024" into bytes/sec.
-// It returns 0 for unlimited or invalid input.
 func ParseSpeedLimit(s string) int64 {
 	s = strings.ToLower(strings.TrimSpace(s))
 	switch s {
@@ -402,20 +383,34 @@ func ParseSpeedLimit(s string) int64 {
 	return 0
 }
 
-// Throttler is a token-bucket limiter for chunked streams. Not safe for
-// concurrent use; create one per stream.
 type Throttler struct {
 	rate   float64
 	tokens float64
 	last   time.Time
 }
 
-// NewThrottler returns a limiter for rate bytes/sec (0 = unlimited).
 func NewThrottler(rate int64) *Throttler {
 	return &Throttler{rate: float64(rate), tokens: float64(rate), last: time.Now()}
 }
 
-// Consume accounts for n bytes and sleeps as needed.
+func (t *Throttler) SetRate(rate int64) {
+	if t == nil {
+		return
+	}
+	r := float64(rate)
+	if r < 0 {
+		r = 0
+	}
+	if r == t.rate {
+		return
+	}
+	t.rate = r
+	if t.rate > 0 && t.tokens > t.rate {
+		t.tokens = t.rate
+	}
+	t.last = time.Now()
+}
+
 func (t *Throttler) Consume(ctx context.Context, n int) error {
 	if t == nil || t.rate <= 0 || n <= 0 {
 		return nil

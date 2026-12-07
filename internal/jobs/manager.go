@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/burhanverse/tgdl/internal/archive"
-	"github.com/burhanverse/tgdl/internal/config"
+	"github.com/burhanverse/tgdl/internal/diskgov"
 	"github.com/burhanverse/tgdl/internal/dl"
 	"github.com/burhanverse/tgdl/internal/fsutil"
 	"github.com/burhanverse/tgdl/internal/media"
@@ -32,8 +32,11 @@ type Manager struct {
 	dlSem    *ResizableSemaphore
 	ulSem    *ResizableSemaphore
 	heavySem *ResizableSemaphore
+	gov      *diskgov.Governor
 
 	retryCooldown time.Duration
+	stableDur     time.Duration
+	uploadPollMin time.Duration
 
 	mu        sync.Mutex
 	states    map[string]*State
@@ -66,21 +69,76 @@ func NewManager(d *Deps, lim *pacing.TelegramLimiter) *Manager {
 		ulSem:         NewResizableSemaphore(mcUL),
 		heavySem:      hs,
 		retryCooldown: 10 * time.Second,
+		stableDur:     stableFor,
+		uploadPollMin: 1500 * time.Millisecond,
 		states:        map[string]*State{},
+	}
+	if d != nil && d.Cfg != nil {
+		cfg := d.Cfg
+		m.gov = diskgov.NewGovernor(diskgov.Options{
+			DownloadsDir: cfg.DownloadsDir(),
+			FloorFunc:    func() int64 { return cfg.MinFreeDiskBytes },
+			CapFunc: func() int64 {
+				if cfg.HasMaxTotalDownloads {
+					return cfg.MaxTotalDownloadsB
+				}
+				return 0
+			},
+			SpeedLimitFunc: func() int64 {
+				return pacing.ParseSpeedLimit(cfg.GlobalSpeedLimit)
+			},
+		})
+		m.gov.ProbeAndCalibrate()
 	}
 	d.RegisterTempDir = m.RegisterTempDir
 	m.sources = DefaultSources(d)
 	return m
 }
 
+func (m *Manager) Governor() *diskgov.Governor {
+	return m.gov
+}
+
+func (m *Manager) DiskStatus() diskgov.StatusSnapshot {
+	if m.gov == nil {
+		return diskgov.StatusSnapshot{}
+	}
+	return m.gov.Status()
+}
+
+func (m *Manager) RecalibrateDisk() {
+	if m.gov != nil {
+		m.gov.RecalibrateIfIdle()
+	}
+}
+
+func (m *Manager) SetGovernor(g *diskgov.Governor) {
+	m.gov = g
+}
+
+func (m *Manager) SetTiming(stableDur, uploadPollMin time.Duration) {
+	m.stableDur = stableDur
+	m.uploadPollMin = uploadPollMin
+}
+
 func (m *Manager) Start(ctx context.Context) error {
 	m.root, m.stop = context.WithCancel(ctx)
+	if m.gov != nil {
+		m.gov.ProbeAndCalibrate()
+	}
 	pending, err := m.d.Store.ResumableJobs(ctx)
 	if err != nil {
 		return fmt.Errorf("load resumable jobs: %w", err)
 	}
 	m.cleanupOrphans(pending)
 	m.cleanupOldTempFiles()
+	if m.gov != nil {
+		m.wg.Add(1)
+		go func() {
+			defer m.wg.Done()
+			m.gov.Start(m.root)
+		}()
+	}
 	for _, j := range pending {
 		slog.Info("resuming job", "job", j.ID, "status", j.Status)
 		m.Add(j.ID)
@@ -309,9 +367,6 @@ func (m *Manager) run(id string) {
 	}
 	dest := filepath.Join(m.d.Cfg.DownloadsDir(), job.DownloadDir())
 	st := newState(job, dest, dest+"_extract", m.root)
-	if m.d.Cfg.HasMaxTotalDownloads {
-		st.SetMaxBytes(m.d.Cfg.MaxTotalDownloadsB)
-	}
 	if savedNames, err := m.d.Store.GetFileNames(m.root, id); err == nil {
 		for disk, display := range savedNames {
 			st.SetFileName(disk, fsutil.FileName{Display: display, Disk: disk})
@@ -332,6 +387,30 @@ func (m *Manager) run(id string) {
 		m.mu.Unlock()
 		st.cancel()
 	}()
+
+	if m.gov != nil {
+		gate := m.gov.RegisterJob(diskgov.JobSpec{
+			ID:      job.ID,
+			Dest:    st.Dest,
+			Extract: st.Extract,
+			WaitAll: isWaitAllJob(job, st.Args()),
+			OnDiskSample: func(totalBytes int64, newestFile string) {
+				if st.isDiskMonitored() {
+					st.observeDisk(totalBytes, newestFile)
+				}
+			},
+			OnModeChange: func(mode diskgov.Mode, backlogBytes int64, throttleBps int64, reason string) {
+				st.setDiskState(mode, backlogBytes, throttleBps)
+			},
+			OnHardFail: func(reason string) {
+				st.setFatal(reason)
+				st.cancel()
+				st.kill()
+			},
+		})
+		st.setGate(gate)
+		defer m.gov.UnregisterJob(job.ID)
+	}
 
 	m.ensureStatusMessage(st)
 
@@ -429,7 +508,7 @@ func (m *Manager) render(st *State, force bool) {
 		if m.lim.InFlood(ref.ChatID) {
 			return
 		}
-		if time.Since(lastEdit) < 4*time.Second {
+		if time.Since(lastEdit) < 2*time.Second {
 			return
 		}
 	}
@@ -532,7 +611,13 @@ func (m *Manager) downloadStage(st *State) {
 	defer m.dlSem.Release(1)
 	m.setStatus(st, store.StatusDownloading)
 
-	if free, err := fsutil.FreeDiskSpace(m.d.Cfg.DownloadsDir()); err == nil {
+	if m.gov != nil {
+		if err := m.gov.CheckFreeBeforeDownload(); err != nil {
+			st.setFatal(err.Error())
+			st.setResult(dl.Result{ErrorTail: err.Error()})
+			return
+		}
+	} else if free, err := fsutil.FreeDiskSpace(m.d.Cfg.DownloadsDir()); err == nil {
 		if int64(free) < m.d.Cfg.MinFreeDiskBytes {
 			errMsg := fmt.Sprintf("insufficient free disk space before download: %s free, %s required",
 				status.Size(float64(free)), status.Size(float64(m.d.Cfg.MinFreeDiskBytes)))
@@ -547,43 +632,18 @@ func (m *Manager) downloadStage(st *State) {
 		return
 	}
 	args := st.Args()
-	req := &Request{Job: job, Args: args, URL: dl.FirstURL(job.URL), Dest: st.Dest, St: st}
+	waitAll := isWaitAllJob(job, args)
+	req := &Request{Job: job, Args: args, URL: dl.FirstURL(job.URL), Dest: st.Dest, St: st, Gate: st.gate(), WaitAll: waitAll}
 	src := pickSource(m.sources, req)
 	slog.Info("starting download", "job", job.ID, "source", src.Name())
 
-	diskCtx, cancelDisk := context.WithCancel(st.ctx)
-	defer cancelDisk()
-	go func() {
-		t := time.NewTicker(5 * time.Second)
-		defer t.Stop()
-		for {
-			select {
-			case <-diskCtx.Done():
-				return
-			case <-t.C:
-				if free, err := fsutil.FreeDiskSpace(m.d.Cfg.DownloadsDir()); err == nil {
-					if int64(free) < m.d.Cfg.MinFreeDiskBytes {
-						errMsg := fmt.Sprintf("free disk space dropped below minimum limit (%s < %s)",
-							status.Size(float64(free)), status.Size(float64(m.d.Cfg.MinFreeDiskBytes)))
-						st.setFatal(errMsg)
-						st.cancel()
-						st.kill()
-						return
-					}
-				}
-			}
-		}
-	}()
-
-	stopMon := func() {}
-	if diskMonitored(src) {
-		ctx, cancel := context.WithCancel(st.ctx)
-		go m.monitorDisk(ctx, st)
-		stopMon = cancel
+	if m.gov != nil {
+		m.gov.OnJobStart()
+		st.setDiskMonitored(diskMonitored(src))
+		m.gov.SetDownloading(job.ID, true)
+		defer m.gov.SetDownloading(job.ID, false)
 	}
 	res := src.Fetch(st.ctx, req)
-	stopMon()
-	cancelDisk()
 	if st.ctx.Err() != nil {
 		res = dl.Result{ErrorTail: "cancelled"}
 		st.setResult(res)
@@ -608,82 +668,6 @@ func (m *Manager) downloadStage(st *State) {
 		st.mu.Unlock()
 	}
 	st.setResult(res)
-}
-
-func (m *Manager) monitorDisk(ctx context.Context, st *State) {
-	monitorDisk(ctx, m.d.Cfg, st)
-}
-
-func monitorDisk(ctx context.Context, cfg *config.Config, st *State) {
-	interval := 2 * time.Second
-	timer := time.NewTimer(interval)
-	defer timer.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-timer.C:
-			var totalSize int64
-			var fileCount int
-			var newestFile string
-			var newestTime time.Time
-
-			_ = filepath.WalkDir(st.Dest, func(path string, d os.DirEntry, err error) error {
-				if err != nil {
-					return nil
-				}
-				if d.IsDir() {
-					if fsutil.ShouldIgnoreName(d.Name()) && path != st.Dest {
-						return filepath.SkipDir
-					}
-					return nil
-				}
-				if fsutil.ShouldIgnoreName(d.Name()) {
-					return nil
-				}
-				info, err := d.Info()
-				if err != nil {
-					return nil
-				}
-				sz := info.Size()
-				if sz == 0 {
-					return nil
-				}
-				totalSize += sz
-				fileCount++
-				mt := info.ModTime()
-				if mt.After(newestTime) {
-					newestTime = mt
-					newestFile = d.Name()
-				}
-				return nil
-			})
-
-			st.observeDisk(totalSize, newestFile)
-
-			if cfg != nil {
-				if free, err := fsutil.FreeDiskSpace(cfg.DownloadsDir()); err == nil && int64(free) < cfg.MinFreeDiskBytes {
-					errMsg := fmt.Sprintf("free disk space dropped below minimum limit (%s < %s)",
-						status.Size(float64(free)), status.Size(float64(cfg.MinFreeDiskBytes)))
-					st.setFatal(errMsg)
-					st.cancel()
-					st.kill()
-					return
-				}
-			}
-
-			if fileCount < 500 {
-				interval = 2 * time.Second
-			} else if fileCount >= 5000 {
-				interval = 10 * time.Second
-			} else {
-				fraction := float64(fileCount-500) / 4500.0
-				interval = 2*time.Second + time.Duration(fraction*float64(8*time.Second))
-			}
-			timer.Reset(interval)
-		}
-	}
 }
 
 func (m *Manager) archiveAll(st *State, args dl.Args) error {

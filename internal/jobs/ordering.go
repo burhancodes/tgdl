@@ -20,10 +20,18 @@ type uploadUnit struct {
 }
 
 func readyFiles(st *State, track map[string]seen, done bool) []string {
-	return readyFilesAt(st, track, done, time.Now())
+	return readyFilesAtWithStable(st, track, done, time.Now(), stableFor)
+}
+
+func readyFilesWithStable(st *State, track map[string]seen, done bool, stable time.Duration) []string {
+	return readyFilesAtWithStable(st, track, done, time.Now(), stable)
 }
 
 func readyFilesAt(st *State, track map[string]seen, done bool, now time.Time) []string {
+	return readyFilesAtWithStable(st, track, done, now, stableFor)
+}
+
+func readyFilesAtWithStable(st *State, track map[string]seen, done bool, now time.Time, stable time.Duration) []string {
 	var out []string
 	live := map[string]struct{}{}
 	blocked := false
@@ -43,7 +51,7 @@ func readyFilesAt(st *State, track map[string]seen, done bool, now time.Time) []
 				blocked = true
 				continue
 			}
-			if now.Sub(prev.at) < stableFor || now.Sub(fi.ModTime) < stableFor {
+			if now.Sub(prev.at) < stable || now.Sub(fi.ModTime) < stable {
 				blocked = true
 				continue
 			}

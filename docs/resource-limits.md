@@ -10,7 +10,7 @@ To eliminate OOM crashes and resource storms:
 1. **Streaming Uploads**: All Telegram uploads stream directly from disk using chunked multipart HTTP requests (`io.MultiReader`). Files are never buffered in memory.
 2. **Streaming Decryption & Subprocess Pipes**: HLS AES-128-CBC downloads decrypt stream-by-stream directly to disk. Subprocess output is captured in a bounded tail buffer (~64 KiB), avoiding memory leaks from verbose tool outputs.
 3. **Heavy Work Concurrency Gate**: A centralized weighted semaphore restricts concurrent CPU- and RAM-intensive jobs (extraction, archiving, remuxing, and file splitting).
-4. **Volume Creation & Disk Guards**: Directory archiving creates multi-part volumes in a single pass (`7z a -v<N>m`) without full intermediate archives. Free disk space is verified before and during operations.
+4. **Volume Creation & Auto-Calibrated Disk Governor**: Directory archiving creates multi-part volumes in a single pass (`7z a -v<N>m`) without full intermediate archives. An always-on, auto-calibrated Disk Governor (`internal/diskgov`) monitors `DownloadsDir()` free space and on-disk backlog, proportionally throttling or pausing streaming downloads so uploads can drain disk before `MIN_FREE_DISK_BYTES` is breached. It requires no extra configuration and respects `MIN_FREE_DISK_BYTES` and `MAX_TOTAL_DOWNLOADS_BYTES` (enforced against on-disk backlog rather than cumulative bytes). See [docs/disk-governor.md](disk-governor.md) for calibration constants and source enforcement details.
 
 ---
 

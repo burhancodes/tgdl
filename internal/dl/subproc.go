@@ -15,8 +15,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 
 	"github.com/burhanverse/tgdl/internal/config"
+	"github.com/burhanverse/tgdl/internal/diskgov"
 	"github.com/burhanverse/tgdl/internal/fsutil"
 	"github.com/burhanverse/tgdl/internal/pacing"
 	"github.com/burhanverse/tgdl/internal/upload"
@@ -46,6 +48,9 @@ type RunOpts struct {
 	Procs           ProcRegistry
 	Chain           []Engine
 	RegisterTempDir func(string) func()
+	Gate            diskgov.Gate
+	OnSkip          func(name, reason string)
+	Preflight       bool
 }
 
 func isFile(p string) bool { st, err := os.Stat(p); return err == nil && st.Mode().IsRegular() }
@@ -203,7 +208,9 @@ func (r *Runner) gdlCmd(url, dest string, o RunOpts) *exec.Cmd {
 	}
 	args = append(args, SanitizeExtraArgs(o.ExtraArgs)...)
 	args = append(args, url)
-	return exec.Command("gallery-dl", args...)
+	cmd := exec.Command("gallery-dl", args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	return cmd
 }
 
 func findCDL() (string, bool) {
@@ -234,7 +241,9 @@ func (r *Runner) cdlCmd(url, dest string, o RunOpts) (*exec.Cmd, error) {
 	}
 	args = append(args, SanitizeExtraArgs(o.ExtraArgs)...)
 	args = append(args, url)
-	return exec.Command(bin, args...), nil
+	cmd := exec.Command(bin, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	return cmd, nil
 }
 
 type procOut struct {
@@ -258,7 +267,7 @@ func tail(lines []string, n int) []string {
 	return lines
 }
 
-func runProc(ctx context.Context, cmd *exec.Cmd, procs ProcRegistry, onLine func(string) bool) (*procOut, error) {
+func runProc(ctx context.Context, cmd *exec.Cmd, procs ProcRegistry, gate diskgov.Gate, onLine func(string) bool) (*procOut, error) {
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -274,12 +283,15 @@ func runProc(ctx context.Context, cmd *exec.Cmd, procs ProcRegistry, onLine func
 		procs.Register(cmd)
 		defer procs.Unregister()
 	}
+	stopGate := watchSubprocGate(ctx, cmd, gate)
+	defer stopGate()
+
 	stop := make(chan struct{})
 	defer close(stop)
 	go func() {
 		select {
 		case <-ctx.Done():
-			_ = cmd.Process.Kill()
+			killProcessGroup(cmd)
 		case <-stop:
 		}
 	}()
@@ -358,7 +370,7 @@ func (r *Runner) runGDL(ctx context.Context, url, dest string, o RunOpts, base i
 	}
 	cmd := r.gdlCmd(url, dest, o)
 	slog.Info("gallery-dl run", "url", url, "user_id", o.UserID)
-	out, err := runProc(ctx, cmd, o.Procs, func(line string) bool {
+	out, err := runProc(ctx, cmd, o.Procs, o.Gate, func(line string) bool {
 		name := ""
 		if parts := strings.Fields(line); len(parts) > 0 {
 			last := strings.Trim(parts[len(parts)-1], `'"`)
@@ -390,7 +402,7 @@ func (r *Runner) runCDL(ctx context.Context, url, dest string, o RunOpts, base i
 	}
 	slog.Info("cyberdrop-dl run", "url", url, "user_id", o.UserID)
 	count := 0
-	out, err := runProc(ctx, cmd, o.Procs, func(line string) bool {
+	out, err := runProc(ctx, cmd, o.Procs, o.Gate, func(line string) bool {
 		name := ""
 		if m := cdlLockRE.FindStringSubmatch(line); m != nil {
 			name = strings.TrimSpace(m[1])
@@ -448,6 +460,11 @@ func (r *Runner) Run(ctx context.Context, rawURL, dest string, o RunOpts) (Resul
 	total := 0
 	var toolErr error
 	for _, u := range urls {
+		if o.Gate != nil {
+			if err := o.Gate.Wait(ctx); err != nil {
+				return Result{}, err
+			}
+		}
 		if o.OnProgress != nil {
 			o.OnProgress(total, "", u)
 		}
@@ -497,6 +514,9 @@ func (r *Runner) Run(ctx context.Context, rawURL, dest string, o RunOpts) (Resul
 					o.OnProgress(total+1, p.File, u)
 				}
 			})
+			d.Gate = o.Gate
+			d.OnSkip = o.OnSkip
+			d.Preflight = o.Preflight
 			if paths, err := d.Download(ctx, dest, u); err == nil && len(paths) > 0 {
 				total += len(paths)
 			} else if err != nil && ctx.Err() != nil {

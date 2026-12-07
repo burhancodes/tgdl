@@ -25,6 +25,7 @@ import (
 	"google.golang.org/api/option"
 
 	"github.com/burhanverse/tgdl/internal/config"
+	"github.com/burhanverse/tgdl/internal/diskgov"
 	"github.com/burhanverse/tgdl/internal/fsutil"
 	"github.com/burhanverse/tgdl/internal/pacing"
 )
@@ -235,10 +236,13 @@ func (a *Auth) FinishOAuth(ctx context.Context, conf *oauth2.Config, code string
 }
 
 type Downloader struct {
-	cfg      *config.Config
-	svc      *drive.Service
-	auth     *Auth
-	Progress ProgressFunc
+	cfg       *config.Config
+	svc       *drive.Service
+	auth      *Auth
+	Progress  ProgressFunc
+	Gate      diskgov.Gate
+	OnSkip    func(name, reason string)
+	Preflight bool
 
 	downloaded int64
 	start      time.Time
@@ -423,6 +427,9 @@ func (d *Downloader) downloadFolder(ctx context.Context, id, path string) error 
 			return err
 		}
 		if _, err := d.downloadFile(ctx, e.f, parent); err != nil {
+			if errors.Is(err, diskgov.ErrFileTooLargeForDisk) {
+				continue
+			}
 			return err
 		}
 	}
@@ -430,11 +437,28 @@ func (d *Downloader) downloadFolder(ctx context.Context, id, path string) error 
 }
 
 func (d *Downloader) downloadFile(ctx context.Context, m *drive.File, parent string) (string, error) {
+	name := sanitize(m.Name)
+	if d.Gate != nil {
+		if m.Size > 0 {
+			if d.Preflight {
+				if err := d.Gate.CheckPreflight(m.Size, false); err != nil {
+					return "", err
+				}
+			} else if err := d.Gate.CheckIncoming(m.Size); err != nil {
+				if d.OnSkip != nil {
+					d.OnSkip(name, err.Error())
+				}
+				return "", err
+			}
+		}
+		if err := d.Gate.Wait(ctx); err != nil {
+			return "", err
+		}
+	}
 	svc, err := d.service(ctx)
 	if err != nil {
 		return "", err
 	}
-	name := sanitize(m.Name)
 	var resp *http.Response
 	if exp, ok := exportMap[m.MimeType]; ok {
 		if !strings.HasSuffix(strings.ToLower(name), exp.Ext) {
@@ -459,15 +483,30 @@ func (d *Downloader) downloadFile(ctx context.Context, m *drive.File, parent str
 	if err != nil {
 		return "", err
 	}
-	thr := pacing.NewThrottler(pacing.ParseSpeedLimit(d.cfg.GlobalSpeedLimit))
+	var baseLimit int64
+	if d.cfg != nil {
+		baseLimit = pacing.ParseSpeedLimit(d.cfg.GlobalSpeedLimit)
+	}
+	thr := pacing.NewThrottler(baseLimit)
 	buf := make([]byte, 1<<20)
 	for {
+		if d.Gate != nil {
+			if err := d.Gate.Wait(ctx); err != nil {
+				_ = f.Close()
+				_ = os.Remove(part)
+				return "", err
+			}
+			thr.SetRate(diskgov.EffectiveRate(baseLimit, d.Gate.ThrottleRate()))
+		}
 		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
 			if _, werr := f.Write(buf[:n]); werr != nil {
 				_ = f.Close()
 				_ = os.Remove(part)
 				return "", werr
+			}
+			if d.Gate != nil {
+				d.Gate.RecordDownloaded(int64(n))
 			}
 			if terr := thr.Consume(ctx, n); terr != nil {
 				_ = f.Close()

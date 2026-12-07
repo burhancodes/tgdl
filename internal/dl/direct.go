@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/burhanverse/tgdl/internal/config"
+	"github.com/burhanverse/tgdl/internal/diskgov"
 	"github.com/burhanverse/tgdl/internal/fsutil"
 	"github.com/burhanverse/tgdl/internal/netguard"
 	"github.com/burhanverse/tgdl/internal/pacing"
@@ -97,12 +98,23 @@ type Direct struct {
 	Headers   map[string]string
 	Progress  ProgressFunc
 	FileNames map[string]fsutil.FileName
+	Gate      diskgov.Gate
+	OnSkip    func(name, reason string)
+	Preflight bool
 
 	processed int64
 	total     int64
 	failed    int
 	files     []string
 }
+
+type skipItemError struct {
+	name string
+	err  error
+}
+
+func (e *skipItemError) Error() string { return e.err.Error() }
+func (e *skipItemError) Unwrap() error { return e.err }
 
 func NewDirect(cfg *config.Config, progress ProgressFunc) *Direct {
 	return &Direct{
@@ -205,16 +217,37 @@ func (d *Direct) DownloadItems(ctx context.Context, destDir string, items []item
 	if err := os.MkdirAll(destDir, 0o755); err != nil {
 		return nil, err
 	}
-	thr := pacing.NewThrottler(pacing.ParseSpeedLimit(d.cfg.GlobalSpeedLimit))
+	var baseLimit int64
+	if d.cfg != nil {
+		baseLimit = pacing.ParseSpeedLimit(d.cfg.GlobalSpeedLimit)
+	}
+	thr := pacing.NewThrottler(baseLimit)
 	for _, it := range items {
 		if err := ctx.Err(); err != nil {
 			return d.files, err
 		}
+		if d.Gate != nil {
+			if err := d.Gate.Wait(ctx); err != nil {
+				return d.files, err
+			}
+			thr.SetRate(diskgov.EffectiveRate(baseLimit, d.Gate.ThrottleRate()))
+		}
 		d.report("", it.URL)
-		p, err := d.fetchItem(ctx, destDir, it, thr)
+		p, err := d.fetchItem(ctx, destDir, it, thr, baseLimit)
 		if err != nil {
 			if ctx.Err() != nil {
 				return d.files, ctx.Err()
+			}
+			var se *skipItemError
+			if errors.As(err, &se) {
+				if d.OnSkip != nil {
+					d.OnSkip(se.name, se.err.Error())
+				}
+				d.failed++
+				continue
+			}
+			if errors.Is(err, diskgov.ErrPreflightFailed) || errors.Is(err, diskgov.ErrDiskSpaceExhausted) {
+				return d.files, err
 			}
 			d.failed++
 			slog.Error("direct item failed", "url", it.URL, "err", err)
@@ -267,7 +300,7 @@ func (d *Direct) newRequest(ctx context.Context, u string) (*http.Request, error
 	return req, nil
 }
 
-func (d *Direct) fetchItem(ctx context.Context, destDir string, it item, thr *pacing.Throttler) (string, error) {
+func (d *Direct) fetchItem(ctx context.Context, destDir string, it item, thr *pacing.Throttler, baseLimit int64) (string, error) {
 	if !d.cfg.AllowPrivateURLs {
 		if err := netguard.CheckURL(ctx, it.URL); err != nil {
 			return "", err
@@ -337,6 +370,15 @@ func (d *Direct) fetchItem(ctx context.Context, destDir string, it item, thr *pa
 	}
 
 	if resp.ContentLength > 0 {
+		if d.Gate != nil {
+			if d.Preflight {
+				if err := d.Gate.CheckPreflight(resp.ContentLength, false); err != nil {
+					return "", err
+				}
+			} else if err := d.Gate.CheckIncoming(resp.ContentLength); err != nil {
+				return "", &skipItemError{name: fn.Display, err: err}
+			}
+		}
 		d.total += resp.ContentLength
 	}
 	out := filepath.Join(saveDir, fn.Disk)
@@ -355,11 +397,21 @@ func (d *Direct) fetchItem(ctx context.Context, destDir string, it item, thr *pa
 
 	buf := make([]byte, chunkSize)
 	for {
+		if d.Gate != nil {
+			if err := d.Gate.Wait(ctx); err != nil {
+				cleanup()
+				return "", err
+			}
+			thr.SetRate(diskgov.EffectiveRate(baseLimit, d.Gate.ThrottleRate()))
+		}
 		n, rerr := br.Read(buf)
 		if n > 0 {
 			if _, werr := f.Write(buf[:n]); werr != nil {
 				cleanup()
 				return "", werr
+			}
+			if d.Gate != nil {
+				d.Gate.RecordDownloaded(int64(n))
 			}
 			if terr := thr.Consume(ctx, n); terr != nil {
 				cleanup()

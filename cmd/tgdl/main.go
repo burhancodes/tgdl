@@ -339,12 +339,14 @@ func registerLiveSettingsHooks(setMgr *settings.Manager, cfg *config.Config, mgr
 			return errors.New("invalid min free disk bytes")
 		}
 		c.MinFreeDiskBytes = b
+		mgr.RecalibrateDisk()
 		return nil
 	})
 	setMgr.RegisterHook("MAX_TOTAL_DOWNLOADS_BYTES", func(ctx context.Context, c *config.Config, key, val string) error {
 		if strings.TrimSpace(val) == "" {
 			c.HasMaxTotalDownloads = false
 			c.MaxTotalDownloadsB = 0
+			mgr.RecalibrateDisk()
 			return nil
 		}
 		b, err := settings.ParseBytes(val)
@@ -353,6 +355,7 @@ func registerLiveSettingsHooks(setMgr *settings.Manager, cfg *config.Config, mgr
 		}
 		c.MaxTotalDownloadsB = b
 		c.HasMaxTotalDownloads = true
+		mgr.RecalibrateDisk()
 		return nil
 	})
 	setMgr.RegisterHook("MAX_JOBS_PER_CHAT", func(ctx context.Context, c *config.Config, key, val string) error {

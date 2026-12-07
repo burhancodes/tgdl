@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/burhanverse/tgdl/internal/config"
+	"github.com/burhanverse/tgdl/internal/diskgov"
 	"github.com/burhanverse/tgdl/internal/dl"
 	"github.com/burhanverse/tgdl/internal/fsutil"
 	"github.com/burhanverse/tgdl/internal/gdrive"
@@ -36,11 +37,13 @@ type Deps struct {
 }
 
 type Request struct {
-	Job  *store.Job
-	Args dl.Args
-	URL  string
-	Dest string
-	St   *State
+	Job     *store.Job
+	Args    dl.Args
+	URL     string
+	Dest    string
+	St      *State
+	Gate    diskgov.Gate
+	WaitAll bool
 }
 
 type Source interface {
@@ -214,7 +217,12 @@ func (s renameSource) Fetch(ctx context.Context, r *Request) dl.Result {
 			continue
 		}
 
-		if free, err := fsutil.FreeDiskSpace(s.d.Cfg.DownloadsDir()); err == nil {
+		if r.Gate != nil {
+			if err := r.Gate.CheckIncoming(f.Size); err != nil {
+				r.St.addSkip(f.Name, err.Error())
+				continue
+			}
+		} else if free, err := fsutil.FreeDiskSpace(s.d.Cfg.DownloadsDir()); err == nil {
 			if int64(free) < f.Size+s.d.Cfg.MinFreeDiskBytes {
 				r.St.addSkip(f.Name, "insufficient disk space")
 				continue
@@ -224,6 +232,11 @@ func (s renameSource) Fetch(ctx context.Context, r *Request) dl.Result {
 		for {
 			if ctx.Err() != nil {
 				return fail("cancelled")
+			}
+			if r.Gate != nil {
+				if err := r.Gate.Wait(ctx); err != nil {
+					return fail("cancelled")
+				}
 			}
 			existing := fsutil.ListUploadableWithInfo(r.Dest)
 			var pendingCount int
@@ -235,7 +248,7 @@ func (s renameSource) Fetch(ctx context.Context, r *Request) dl.Result {
 					totalExisting += fi.Size
 				}
 			}
-			if s.d.Cfg.HasMaxTotalDownloads && totalExisting+f.Size > s.d.Cfg.MaxTotalDownloadsB {
+			if r.Gate == nil && s.d.Cfg.HasMaxTotalDownloads && totalExisting+f.Size > s.d.Cfg.MaxTotalDownloadsB {
 				if err := pacing.Sleep(ctx, 500*time.Millisecond); err != nil {
 					return fail("cancelled")
 				}
@@ -294,6 +307,11 @@ func (unzipSource) Match(r *Request) bool {
 }
 func (s unzipSource) Fetch(ctx context.Context, r *Request) dl.Result {
 	if existing := listAll(r.Dest); len(existing) == 0 && r.Args.TGFile != nil {
+		if r.Gate != nil && r.Args.TGFile.Size > 0 {
+			if err := r.Gate.CheckPreflight(r.Args.TGFile.Size, false); err != nil {
+				return fail("%v", err)
+			}
+		}
 		if _, err := downloadTG(ctx, s.d, r.St, r.Args.TGFile, r.Dest); err != nil {
 			slog.Error("unzip: telegram download failed", "job", r.Job.ID, "err", err)
 			return fail("download replied Telegram media: %v", err)
@@ -309,6 +327,20 @@ func (mirrorTGSource) Match(r *Request) bool {
 	return (strings.HasPrefix(r.URL, "mirror_tg:") || (r.Args.IsMirror && !r.Args.Unzip)) && r.Args.TGFile != nil
 }
 func (s mirrorTGSource) Fetch(ctx context.Context, r *Request) dl.Result {
+	if r.Gate != nil && r.Args.TGFile != nil {
+		if r.Args.TGFile.Size > 0 {
+			if r.WaitAll {
+				if err := r.Gate.CheckPreflight(r.Args.TGFile.Size, false); err != nil {
+					return fail("%v", err)
+				}
+			} else if err := r.Gate.CheckIncoming(r.Args.TGFile.Size); err != nil {
+				return fail("%v", err)
+			}
+		}
+		if err := r.Gate.Wait(ctx); err != nil {
+			return fail("cancelled")
+		}
+	}
 	p, err := downloadTG(ctx, s.d, r.St, r.Args.TGFile, r.Dest)
 	if err != nil {
 		return fail("%v", err)
@@ -326,6 +358,9 @@ func (s driveSource) Fetch(ctx context.Context, r *Request) dl.Result {
 	r.St.SetEngine("Google Drive API")
 	link := strings.TrimPrefix(strings.TrimPrefix(r.Job.URL, "gdrive:"), "gd2tg:")
 	dr := gdrive.NewDownloader(s.d.Cfg, r.Args.UserIDInt(), r.St.SpeedBytes)
+	dr.Gate = r.Gate
+	dr.OnSkip = r.St.addSkip
+	dr.Preflight = r.WaitAll
 	if _, err := dr.DownloadLink(ctx, link, r.Dest); err != nil {
 		return fail("%v", err)
 	}
@@ -339,6 +374,9 @@ func (megaSource) Match(r *Request) bool { return mega.IsMegaURL(r.URL) }
 func (s megaSource) Fetch(ctx context.Context, r *Request) dl.Result {
 	r.St.SetEngine("Mega API")
 	dr := mega.NewDownloader(s.d.Cfg, r.St.SpeedBytes)
+	dr.Gate = r.Gate
+	dr.OnSkip = r.St.addSkip
+	dr.Preflight = r.WaitAll
 	files, err := dr.DownloadLinks(ctx, r.Job.URL, r.Dest)
 	return resultFromFiles(files, err)
 }
@@ -351,7 +389,7 @@ func (s gofileSource) Match(r *Request) bool {
 }
 func (s gofileSource) Fetch(ctx context.Context, r *Request) dl.Result {
 	r.St.SetEngine("GoFile Bypass")
-	files, err := dl.DownloadGofile(ctx, s.d.Cfg, r.Dest, r.Job.URL, r.St.Bytes)
+	files, err := dl.DownloadGofileWithGate(ctx, s.d.Cfg, r.Dest, r.Job.URL, r.St.Bytes, r.Gate, r.St.addSkip, r.WaitAll)
 	if err == nil {
 		return dl.Result{OK: true, Files: files}
 	}
@@ -360,6 +398,7 @@ func (s gofileSource) Fetch(ctx context.Context, r *Request) dl.Result {
 	res, cerr := s.d.Runner.RunWithBackoff(ctx, raw, r.Dest, dl.RunOpts{
 		UserID: r.Args.UserIDInt(), ExtraArgs: r.Args.CLIExtra(), OnProgress: r.St.Count, Procs: r.St,
 		Chain: []dl.Engine{dl.EngineGalleryDL, dl.EngineCyberdrop},
+		Gate:  r.Gate, OnSkip: r.St.addSkip, Preflight: r.WaitAll,
 	})
 	if cerr != nil {
 		return fail("%v", cerr)
@@ -399,7 +438,7 @@ func (s ariaSource) Fetch(ctx context.Context, r *Request) dl.Result {
 	st.SetEngine("aria2c")
 	st.SetTorrent(torrentJob)
 	h := func(p torrent.Progress) { st.Aria(p.Pct, p.Completed, p.Speed, p.Seeders, p.Connection, p.Name) }
-	return s.d.Aria.Download(ctx, target, r.Dest, r.Args.AriaOptions, h)
+	return s.d.Aria.DownloadWithGate(ctx, target, r.Dest, r.Args.AriaOptions, h, r.Gate, r.WaitAll || torrentJob)
 }
 
 type mirrorSource struct{ d *Deps }
@@ -411,6 +450,9 @@ func (s mirrorSource) Fetch(ctx context.Context, r *Request) dl.Result {
 	target := strings.TrimPrefix(r.Job.URL, "mirror:")
 	r.St.SetEngine("Direct HTTP")
 	d := dl.NewDirect(s.d.Cfg, r.St.Bytes)
+	d.Gate = r.Gate
+	d.OnSkip = r.St.addSkip
+	d.Preflight = r.WaitAll
 	if files, err := d.Download(ctx, r.Dest, target); err == nil {
 		for p, fn := range d.FileNames {
 			r.St.SetFileName(p, fn)
@@ -425,6 +467,7 @@ func (s mirrorSource) Fetch(ctx context.Context, r *Request) dl.Result {
 	res, err := s.d.Runner.Run(ctx, target, r.Dest, dl.RunOpts{
 		UserID: r.Args.UserIDInt(), OnProgress: r.St.Count, Procs: r.St,
 		Chain: []dl.Engine{dl.EngineGalleryDL, dl.EngineCyberdrop},
+		Gate:  r.Gate, OnSkip: r.St.addSkip, Preflight: r.WaitAll,
 	})
 	if err != nil {
 		return fail("%v", err)
@@ -444,6 +487,7 @@ func (s cyberdropSource) Fetch(ctx context.Context, r *Request) dl.Result {
 	res, err := s.d.Runner.Run(ctx, target, r.Dest, dl.RunOpts{
 		UserID: r.Args.UserIDInt(), ExtraArgs: r.Args.CLIExtra(), OnProgress: r.St.Count, Procs: r.St,
 		Chain: []dl.Engine{dl.EngineCyberdrop, dl.EngineGalleryDL},
+		Gate:  r.Gate, OnSkip: r.St.addSkip, Preflight: r.WaitAll,
 	})
 	if err != nil {
 		return fail("%v", err)
@@ -470,6 +514,9 @@ func (s directSource) Fetch(ctx context.Context, r *Request) dl.Result {
 		raw = strings.TrimPrefix(raw, "direct:")
 	}
 	d := dl.NewDirect(s.d.Cfg, r.St.Bytes)
+	d.Gate = r.Gate
+	d.OnSkip = r.St.addSkip
+	d.Preflight = r.WaitAll
 	files, err := d.Download(ctx, r.Dest, raw)
 	for p, fn := range d.FileNames {
 		r.St.SetFileName(p, fn)
@@ -500,6 +547,7 @@ func (s umdSource) Fetch(ctx context.Context, r *Request) dl.Result {
 	res, err := s.d.Runner.RunWithBackoff(ctx, target, r.Dest, dl.RunOpts{
 		UserID: r.Args.UserIDInt(), ExtraArgs: r.Args.CLIExtra(), OnProgress: r.St.Count, Procs: r.St,
 		Chain: chain, RegisterTempDir: s.d.RegisterTempDir,
+		Gate: r.Gate, OnSkip: r.St.addSkip, Preflight: r.WaitAll,
 	})
 	if err != nil {
 		return fail("%v", err)
@@ -516,6 +564,7 @@ func (s galleryDLSource) Fetch(ctx context.Context, r *Request) dl.Result {
 	res, err := s.d.Runner.RunWithBackoff(ctx, r.Job.URL, r.Dest, dl.RunOpts{
 		UserID: r.Args.UserIDInt(), ExtraArgs: r.Args.CLIExtra(), OnProgress: r.St.Count, Procs: r.St,
 		Chain: []dl.Engine{dl.EngineGalleryDL, dl.EngineCyberdrop},
+		Gate:  r.Gate, OnSkip: r.St.addSkip, Preflight: r.WaitAll,
 	})
 	if err != nil {
 		return fail("%v", err)

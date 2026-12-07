@@ -67,7 +67,7 @@ func TestTelegramLimiter_InFlood(t *testing.T) {
 		t.Error("chat 456 should not be in flood wait")
 	}
 
-	lim.NotifyFloodWait(2, 0) // global
+	lim.NotifyFloodWait(2, 0)
 	if !lim.InFlood(456) {
 		t.Error("chat 456 should be in flood wait due to global penalty")
 	}
@@ -109,12 +109,38 @@ func TestTelegramLimiter_SlidingWindow(t *testing.T) {
 		}
 	}
 
-	// The 4th call must wait for the sliding window to free up a slot (from start of 1st call)
 	if err := lim.Acquire(ctx, 999); err != nil {
 		t.Fatal(err)
 	}
 	elapsed := time.Since(start)
 	if elapsed < 75*time.Millisecond {
 		t.Errorf("expected total window time >= 75ms, got %v", elapsed)
+	}
+}
+
+func TestThrottler_SetRate(t *testing.T) {
+	ctx := t.Context()
+	thr := NewThrottler(0)
+	if err := thr.Consume(ctx, 1<<20); err != nil {
+		t.Fatalf("unlimited consume failed: %v", err)
+	}
+
+	thr.SetRate(100000)
+	thr.tokens = 0
+	start := time.Now()
+	if err := thr.Consume(ctx, 10000); err != nil {
+		t.Fatalf("throttled consume failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed < 70*time.Millisecond {
+		t.Errorf("expected throttled consume >= 70ms, got %v", elapsed)
+	}
+
+	thr.SetRate(0)
+	start = time.Now()
+	if err := thr.Consume(ctx, 1<<20); err != nil {
+		t.Fatalf("reset unlimited consume failed: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 20*time.Millisecond {
+		t.Errorf("expected unlimited consume to be fast, got %v", elapsed)
 	}
 }

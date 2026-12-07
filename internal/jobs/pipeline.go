@@ -30,6 +30,15 @@ const (
 	passwordTimeout = 5 * time.Minute
 )
 
+func isWaitAllJob(job *store.Job, args dl.Args) bool {
+	if job == nil {
+		return false
+	}
+	first := dl.FirstURL(job.URL)
+	return hasTorrentOrMetalink(job.URL) || args.ArchiveFormat != "" || args.Unzip || args.Engine == "aria2" ||
+		strings.HasPrefix(first, "unzip:")
+}
+
 func (m *Manager) uploadStage(st *State) {
 	defer st.finishUpload()
 	job := st.Job()
@@ -41,9 +50,7 @@ func (m *Manager) uploadStage(st *State) {
 		}
 	}
 
-	first := dl.FirstURL(job.URL)
-	waitAll := hasTorrentOrMetalink(job.URL) || args.ArchiveFormat != "" || args.Unzip || args.Engine == "aria2" ||
-		strings.HasPrefix(first, "unzip:")
+	waitAll := isWaitAllJob(job, args)
 	if waitAll {
 		select {
 		case <-st.downloaderDone:
@@ -52,14 +59,28 @@ func (m *Manager) uploadStage(st *State) {
 		}
 	}
 
+	if m.gov != nil {
+		m.gov.SetUploaderRunning(job.ID, true)
+		defer m.gov.SetUploaderRunning(job.ID, false)
+	}
+
+	stable := m.stableDur
+	if stable == 0 && m.gov == nil {
+		stable = stableFor
+	}
+	minPoll := m.uploadPollMin
+	if minPoll <= 0 {
+		minPoll = 1500 * time.Millisecond
+	}
+
 	track := map[string]seen{}
-	pollInterval := 1500 * time.Millisecond
+	pollInterval := minPoll
 	for {
 		if st.ctx.Err() != nil {
 			return
 		}
 		done := st.downloadFinished()
-		files := readyFiles(st, track, done)
+		files := readyFilesWithStable(st, track, done, stable)
 		if len(files) == 0 {
 			if done {
 				break
@@ -67,12 +88,14 @@ func (m *Manager) uploadStage(st *State) {
 			if err := pacing.Sleep(st.ctx, pollInterval); err != nil {
 				return
 			}
-			if pollInterval < 10*time.Second {
+			if m.gov != nil && m.gov.IsPaused() {
+				pollInterval = minPoll
+			} else if pollInterval < 10*time.Second {
 				pollInterval = min(10*time.Second, pollInterval+1*time.Second)
 			}
 			continue
 		}
-		pollInterval = 1500 * time.Millisecond
+		pollInterval = minPoll
 		for _, unit := range planUploadUnits(st, files) {
 			if st.ctx.Err() != nil {
 				return
@@ -144,9 +167,14 @@ func (s *State) setAsDoc(v bool) {
 
 func (m *Manager) afterUpload(st *State, f, rel string) {
 	job := st.Job()
+	var deletedSize int64
 	if info, err := os.Stat(f); err == nil {
-		st.addDeleted(info.Size())
+		deletedSize = info.Size()
+		st.addDeleted(deletedSize)
 		_ = os.Remove(f)
+	}
+	if m.gov != nil {
+		m.gov.RecordUploadDrained(job.ID, deletedSize)
 	}
 	_ = m.d.Store.MarkUploaded(context.Background(), job.ID, rel)
 	st.markUploaded(rel)
@@ -177,6 +205,10 @@ func (m *Manager) pace(st *State) {
 	st.mu.Unlock()
 	mult := m.up.mult()
 	c := m.d.Cfg
+	if m.gov != nil && m.gov.IsPaused() {
+		_ = pacing.Sleep(st.ctx, c.TGUploadDelayMin)
+		return
+	}
 	if c.TGBatchSize > 0 && n%c.TGBatchSize == 0 {
 		_ = pacing.Sleep(st.ctx, time.Duration(float64(c.TGBatchCooldown)*mult))
 		return

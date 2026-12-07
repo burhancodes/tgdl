@@ -22,12 +22,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/burhanverse/tgdl/internal/diskgov"
 	"github.com/burhanverse/tgdl/internal/fsutil"
 	"github.com/burhanverse/tgdl/internal/netguard"
+	"github.com/burhanverse/tgdl/internal/pacing"
 )
 
-// IsM3U8URL reports whether the URL is an HLS playlist, by extension or by
-// sniffing the first bytes of the response.
 func (d *Direct) IsM3U8URL(ctx context.Context, raw string) bool {
 	if raw == "" {
 		return false
@@ -102,7 +102,7 @@ type segment struct {
 
 type hlsKey struct {
 	URL string
-	IV  []byte // nil => derive from media sequence
+	IV  []byte
 }
 
 var attrRE = regexp.MustCompile(`([A-Z0-9-]+)=("[^"]*"|[^,]*)`)
@@ -234,9 +234,6 @@ func (d *Direct) getBoundedBytes(ctx context.Context, u string, limit int64) ([]
 	return b, nil
 }
 
-// downloadHLS fetches a VOD playlist's segments through the SSRF-guarded
-// client (so segment URLs are validated too), decrypts AES-128 segments in stream, and
-// remuxes to MP4 (falling back to MKV) with ffmpeg stream copy.
 func (d *Direct) downloadHLS(ctx context.Context, playlistURL, dest string) (string, error) {
 	text, finalURL, err := d.getText(ctx, playlistURL)
 	if err != nil {
@@ -286,6 +283,11 @@ func (d *Direct) downloadHLS(ctx context.Context, playlistURL, dest string) (str
 		}
 	}
 
+	var baseLimit int64
+	if d.cfg != nil {
+		baseLimit = pacing.ParseSpeedLimit(d.cfg.GlobalSpeedLimit)
+	}
+	thr := pacing.NewThrottler(baseLimit)
 	keys := map[string][]byte{}
 	var elapsed float64
 	for _, seg := range mp.Segments {
@@ -293,7 +295,14 @@ func (d *Direct) downloadHLS(ctx context.Context, playlistURL, dest string) (str
 			_ = closeOut()
 			return "", err
 		}
-		if err := d.streamSegment(ctx, seg, out, keys); err != nil {
+		if d.Gate != nil {
+			if err := d.Gate.Wait(ctx); err != nil {
+				_ = closeOut()
+				return "", err
+			}
+			thr.SetRate(diskgov.EffectiveRate(baseLimit, d.Gate.ThrottleRate()))
+		}
+		if err := d.streamSegment(ctx, seg, out, keys, thr, baseLimit); err != nil {
 			_ = closeOut()
 			return "", fmt.Errorf("segment %d: %w", seg.Seq, err)
 		}
@@ -317,7 +326,7 @@ func (d *Direct) downloadHLS(ctx context.Context, playlistURL, dest string) (str
 	return res, nil
 }
 
-func (d *Direct) streamSegment(ctx context.Context, seg segment, out *os.File, keys map[string][]byte) error {
+func (d *Direct) streamSegment(ctx context.Context, seg segment, out *os.File, keys map[string][]byte, thr *pacing.Throttler, baseLimit int64) error {
 	var lastErr error
 	startOffset, err := out.Seek(0, io.SeekCurrent)
 	if err != nil {
@@ -326,10 +335,8 @@ func (d *Direct) streamSegment(ctx context.Context, seg segment, out *os.File, k
 
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(time.Duration(attempt) * time.Second):
+			if serr := pacing.Sleep(ctx, time.Duration(attempt)*time.Second); serr != nil {
+				return serr
 			}
 			if _, err := out.Seek(startOffset, io.SeekStart); err != nil {
 				return err
@@ -362,10 +369,12 @@ func (d *Direct) streamSegment(ctx context.Context, seg segment, out *os.File, k
 		}
 
 		if seg.Key == nil {
-			buf := make([]byte, 1<<20)
-			_, err = io.CopyBuffer(out, resp.Body, buf)
+			err = d.streamSegmentPlain(ctx, resp.Body, out, thr, baseLimit)
 			resp.Body.Close()
 			if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
 				lastErr = err
 				continue
 			}
@@ -391,9 +400,12 @@ func (d *Direct) streamSegment(ctx context.Context, seg segment, out *os.File, k
 			return err
 		}
 		mode := cipher.NewCBCDecrypter(block, iv)
-		err = streamDecryptCBC(resp.Body, out, mode)
+		err = d.streamDecryptCBC(ctx, resp.Body, out, mode, thr, baseLimit)
 		resp.Body.Close()
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			lastErr = err
 			continue
 		}
@@ -402,11 +414,47 @@ func (d *Direct) streamSegment(ctx context.Context, seg segment, out *os.File, k
 	return lastErr
 }
 
-func streamDecryptCBC(r io.Reader, w io.Writer, mode cipher.BlockMode) error {
+func (d *Direct) streamSegmentPlain(ctx context.Context, r io.Reader, w io.Writer, thr *pacing.Throttler, baseLimit int64) error {
+	buf := make([]byte, 1<<20)
+	for {
+		if d.Gate != nil {
+			if err := d.Gate.Wait(ctx); err != nil {
+				return err
+			}
+			thr.SetRate(diskgov.EffectiveRate(baseLimit, d.Gate.ThrottleRate()))
+		}
+		n, rerr := r.Read(buf)
+		if n > 0 {
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return werr
+			}
+			if d.Gate != nil {
+				d.Gate.RecordDownloaded(int64(n))
+			}
+			if terr := thr.Consume(ctx, n); terr != nil {
+				return terr
+			}
+		}
+		if rerr == io.EOF {
+			return nil
+		}
+		if rerr != nil {
+			return rerr
+		}
+	}
+}
+
+func (d *Direct) streamDecryptCBC(ctx context.Context, r io.Reader, w io.Writer, mode cipher.BlockMode, thr *pacing.Throttler, baseLimit int64) error {
 	chunk := make([]byte, 1<<20)
 	var pending []byte
 
 	for {
+		if d.Gate != nil {
+			if err := d.Gate.Wait(ctx); err != nil {
+				return err
+			}
+			thr.SetRate(diskgov.EffectiveRate(baseLimit, d.Gate.ThrottleRate()))
+		}
 		n, err := r.Read(chunk)
 		if n > 0 {
 			pending = append(pending, chunk[:n]...)
@@ -416,6 +464,12 @@ func streamDecryptCBC(r io.Reader, w io.Writer, mode cipher.BlockMode) error {
 					mode.CryptBlocks(pending[:blocks], pending[:blocks])
 					if _, werr := w.Write(pending[:blocks]); werr != nil {
 						return werr
+					}
+					if d.Gate != nil {
+						d.Gate.RecordDownloaded(int64(blocks))
+					}
+					if terr := thr.Consume(ctx, blocks); terr != nil {
+						return terr
 					}
 					pending = append([]byte(nil), pending[blocks:]...)
 				}

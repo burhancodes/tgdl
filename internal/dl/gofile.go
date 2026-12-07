@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/burhanverse/tgdl/internal/config"
+	"github.com/burhanverse/tgdl/internal/diskgov"
 	"github.com/burhanverse/tgdl/internal/fsutil"
 )
 
@@ -223,11 +224,18 @@ func parseGofileItems(cfg *config.Config, contents string) []item {
 }
 
 func DownloadGofile(ctx context.Context, cfg *config.Config, dest, contents string, progress ProgressFunc) ([]string, error) {
+	return DownloadGofileWithGate(ctx, cfg, dest, contents, progress, nil, nil, false)
+}
+
+func DownloadGofileWithGate(ctx context.Context, cfg *config.Config, dest, contents string, progress ProgressFunc, gate diskgov.Gate, onSkip func(string, string), preflight bool) ([]string, error) {
 	items := parseGofileItems(cfg, contents)
 	if len(items) == 0 {
 		return nil, errors.New("no valid GoFile URLs provided for download")
 	}
 	d := NewDirect(cfg, progress)
+	d.Gate = gate
+	d.OnSkip = onSkip
+	d.Preflight = preflight
 	files, err := d.DownloadItems(ctx, dest, items)
 	if err != nil {
 		return nil, err

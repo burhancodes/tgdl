@@ -73,3 +73,35 @@ func TestFit(t *testing.T) {
 		t.Errorf("follow-up message missing full 5000-char name")
 	}
 }
+
+func TestDiskGovernorCardStates(t *testing.T) {
+	paused := Job(Snapshot{
+		JobID:       "j1",
+		Status:      "downloading",
+		DiskMode:    "paused",
+		DiskBacklog: 14 << 30,
+	})
+	if !strings.Contains(paused, "Paused: waiting for uploads to free disk (backlog 14.00GB)") {
+		t.Errorf("paused card missing expected text:\n%s", paused)
+	}
+
+	throttled := Job(Snapshot{
+		JobID:           "j2",
+		Status:          "downloading",
+		DiskMode:        "throttled",
+		DiskThrottleBps: 5 << 20,
+		DiskBacklog:     8 << 30,
+	})
+	if !strings.Contains(throttled, "Throttled (5.00MB/s, backlog 8.00GB)") {
+		t.Errorf("throttled card missing expected text:\n%s", throttled)
+	}
+
+	resumed := Job(Snapshot{
+		JobID:       "j3",
+		Status:      "downloading",
+		DiskResumed: true,
+	})
+	if !strings.Contains(resumed, "Resumed") {
+		t.Errorf("resumed card missing expected text:\n%s", resumed)
+	}
+}
