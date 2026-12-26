@@ -88,3 +88,31 @@ func TestOwnerResolution(t *testing.T) {
 		}
 	})
 }
+
+func TestUploadPoolSizeConfig(t *testing.T) {
+	cases := []struct {
+		name string
+		val  string
+		want int
+	}{
+		{name: "default", val: "", want: 12},
+		{name: "valid_8", val: "8", want: 8},
+		{name: "valid_16", val: "16", want: 16},
+		{name: "clamp_zero", val: "0", want: 12},
+		{name: "clamp_negative", val: "-5", want: 12},
+		{name: "clamp_high", val: "64", want: 32},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TG_UPLOAD_POOL_SIZE", tc.val)
+			cfg, err := Load()
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if cfg.TGUploadPoolSize != tc.want {
+				t.Fatalf("TGUploadPoolSize = %d; want %d", cfg.TGUploadPoolSize, tc.want)
+			}
+		})
+	}
+}

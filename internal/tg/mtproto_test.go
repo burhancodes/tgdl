@@ -5,13 +5,21 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"log/slog"
+	"os"
 	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf16"
 
 	_ "modernc.org/sqlite"
 
+	"github.com/gotd/td/bin"
+	"github.com/gotd/td/proto/codec"
+	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/telegram/uploader"
 	"github.com/gotd/td/tg"
 	"github.com/gotd/td/tgerr"
@@ -280,6 +288,11 @@ func TestMapError(t *testing.T) {
 			wantServer: &ServerError{Code: 503, Message: "SERVICE_UNAVAILABLE"},
 		},
 		{
+			name:       "transport_flood_protocol_err",
+			in:         &codec.ProtocolErr{Code: codec.CodeTransportFlood},
+			wantServer: &ServerError{Code: 429, Message: "TRANSPORT_FLOOD (-429)"},
+		},
+		{
 			name:       "photo_invalid_dimensions_400",
 			in:         &tgerr.Error{Code: 400, Message: "PHOTO_INVALID_DIMENSIONS"},
 			wantBadReq: "PHOTO_INVALID_DIMENSIONS",
@@ -460,5 +473,219 @@ func TestParseHTMLTrailingNewlineInBlockquote(t *testing.T) {
 		if sub[len(sub)-1] == '\n' || sub[len(sub)-1] == ' ' {
 			t.Fatalf("entity [%d] has trailing whitespace: %q", i, string(utf16.Decode(sub)))
 		}
+	}
+}
+
+func TestNewMTProtoConfigAndUploader(t *testing.T) {
+	mDefault := NewMTProto(MTProtoConfig{APIID: 1, APIHash: "hash", BotToken: "1:tok"}, nil)
+	if mDefault.cfg.UploadPoolSize != defaultUploadPoolSize {
+		t.Fatalf("default UploadPoolSize = %d; want %d", mDefault.cfg.UploadPoolSize, defaultUploadPoolSize)
+	}
+	if mDefault.cfg.NoUpdates {
+		t.Fatal("expected NoUpdates to default to false")
+	}
+	if mDefault.newUploader() == nil {
+		t.Fatal("expected non-nil uploader")
+	}
+
+	mCustom := NewMTProto(MTProtoConfig{APIID: 1, APIHash: "hash", BotToken: "1:tok", UploadPoolSize: 16, NoUpdates: true}, nil)
+	if mCustom.cfg.UploadPoolSize != 16 {
+		t.Fatalf("custom UploadPoolSize = %d; want 16", mCustom.cfg.UploadPoolSize)
+	}
+	if !mCustom.cfg.NoUpdates {
+		t.Fatal("expected NoUpdates to be true")
+	}
+	if mCustom.newUploader() == nil {
+		t.Fatal("expected non-nil uploader for custom config")
+	}
+}
+
+func TestFallbackUploadThreads(t *testing.T) {
+	cases := []struct {
+		partSize int
+		want     int
+	}{
+		{partSize: 128 * 1024, want: 8},
+		{partSize: 256 * 1024, want: 4},
+		{partSize: 512 * 1024, want: 2},
+		{partSize: 0, want: 1},
+	}
+	for _, tc := range cases {
+		got := fallbackUploadThreads(tc.partSize)
+		if got != tc.want {
+			t.Fatalf("fallbackUploadThreads(%d) = %d; want %d", tc.partSize, got, tc.want)
+		}
+		if tc.partSize > 0 && got*tc.partSize > singleConnInFlightMaxBytes {
+			t.Fatalf("in-flight budget exceeded for partSize=%d: %d", tc.partSize, got*tc.partSize)
+		}
+	}
+}
+
+type stubInvoker struct {
+	err error
+}
+
+func (s stubInvoker) Invoke(_ context.Context, _ bin.Encoder, _ bin.Decoder) error {
+	return s.err
+}
+
+func TestTransportFloodAndFloodWaitLogging(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	defer slog.SetDefault(prev)
+
+	if !isTransportFlood(&codec.ProtocolErr{Code: codec.CodeTransportFlood}) {
+		t.Fatal("expected CodeTransportFlood to be detected")
+	}
+	if !isTransportFlood(&codec.ProtocolErr{Code: -codec.CodeTransportFlood}) {
+		t.Fatal("expected -CodeTransportFlood to be detected")
+	}
+	if !isTransportFlood(&tgerr.Error{Code: 429, Message: "TRANSPORT_FLOOD"}) {
+		t.Fatal("expected TRANSPORT_FLOOD rpc error to be detected")
+	}
+	if isTransportFlood(errors.New("other error")) {
+		t.Fatal("expected unrelated error not to match transport flood")
+	}
+
+	logConnDead(telegram.ConnDeadEvent{DC: 2, Kind: telegram.ConnKindData, Err: &codec.ProtocolErr{Code: codec.CodeTransportFlood}})
+	if !strings.Contains(buf.String(), "transport flood (-429) disconnect") {
+		t.Fatalf("expected transport flood disconnect log, got %q", buf.String())
+	}
+
+	buf.Reset()
+	mw := floodLogMiddleware()
+	invFlood := mw.Handle(stubInvoker{err: &codec.ProtocolErr{Code: codec.CodeTransportFlood}})
+	_ = invFlood.Invoke(context.Background(), nil, nil)
+	if !strings.Contains(buf.String(), "transport flood (-429)") {
+		t.Fatalf("expected transport flood middleware log, got %q", buf.String())
+	}
+
+	buf.Reset()
+	invWait := mw.Handle(stubInvoker{err: &tgerr.Error{Code: 420, Message: "FLOOD_WAIT_17"}})
+	_ = invWait.Invoke(context.Background(), nil, nil)
+	if !strings.Contains(buf.String(), "flood wait") || !strings.Contains(buf.String(), "retry_after_s=17") {
+		t.Fatalf("expected flood wait middleware log with retry_after_s=17, got %q", buf.String())
+	}
+}
+
+func TestUploadProgressTrackerConcurrentAndCompletionLog(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	defer slog.SetDefault(prev)
+
+	const total = int64(12 * 512 * 1024)
+	var lastSeen atomic.Int64
+	tr := newUploadProgressTracker("sample.bin", total, func(cur, tot int64) {
+		if tot != total {
+			t.Errorf("total = %d; want %d", tot, total)
+		}
+		for {
+			prevVal := lastSeen.Load()
+			if cur < prevVal {
+				t.Errorf("progress regressed: cur=%d < prev=%d", cur, prevVal)
+				return
+			}
+			if lastSeen.CompareAndSwap(prevVal, cur) {
+				return
+			}
+		}
+	})
+	tr.start = time.Now().Add(-2 * time.Second)
+
+	var wg sync.WaitGroup
+	for i := 12; i >= 1; i-- {
+		wg.Add(1)
+		go func(part int) {
+			defer wg.Done()
+			_ = tr.Chunk(context.Background(), uploader.ProgressState{
+				Uploaded: int64(part) * 512 * 1024,
+				Total:    total,
+			})
+		}(i)
+	}
+	wg.Wait()
+
+	if lastSeen.Load() != total {
+		t.Fatalf("lastSeen = %d; want %d", lastSeen.Load(), total)
+	}
+	logs := buf.String()
+	if got := strings.Count(logs, "telegram upload completed"); got != 1 {
+		t.Fatalf("expected exactly 1 completion log, got %d in %q", got, logs)
+	}
+	if !strings.Contains(logs, "avg_mib_s=") || !strings.Contains(logs, "elapsed_ms=") {
+		t.Fatalf("expected throughput fields in completion log, got %q", logs)
+	}
+
+	if got := mibPerSec(2*1024*1024, 2*time.Second); got != 1 {
+		t.Fatalf("mibPerSec = %v; want 1", got)
+	}
+	if got := mibPerSec(0, time.Second); got != 0 {
+		t.Fatalf("mibPerSec(0) = %v; want 0", got)
+	}
+	if got := mibPerSec(1024, 0); got != 0 {
+		t.Fatalf("mibPerSec(elapsed=0) = %v; want 0", got)
+	}
+}
+
+type recordingUploaderRPC struct {
+	mu          sync.Mutex
+	bigParts    int
+	maxPartSize int
+}
+
+func (r *recordingUploaderRPC) UploadSaveFilePart(_ context.Context, _ *tg.UploadSaveFilePartRequest) (bool, error) {
+	return true, nil
+}
+
+func (r *recordingUploaderRPC) UploadSaveBigFilePart(_ context.Context, req *tg.UploadSaveBigFilePartRequest) (bool, error) {
+	r.mu.Lock()
+	r.bigParts++
+	if len(req.Bytes) > r.maxPartSize {
+		r.maxPartSize = len(req.Bytes)
+	}
+	r.mu.Unlock()
+	return true, nil
+}
+
+func TestPooledUploaderFromPathStreams512KiBParts(t *testing.T) {
+	tmp := filepath.Join(t.TempDir(), "big.bin")
+	const fileSize = 11 * 1024 * 1024
+	f, err := os.Create(tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(fileSize); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	var completedBytes atomic.Int64
+	tr := newUploadProgressTracker("big.bin", fileSize, func(cur, tot int64) {
+		if cur == tot {
+			completedBytes.Store(cur)
+		}
+	})
+	rpc := &recordingUploaderRPC{}
+	up := uploader.NewUploader(rpc).
+		WithPartSize(uploadPartSize).
+		WithThreads(defaultUploadPoolSize).
+		WithProgress(tr)
+
+	if _, err := up.FromPath(context.Background(), tmp); err != nil {
+		t.Fatalf("FromPath: %v", err)
+	}
+	if rpc.bigParts != fileSize/uploadPartSize {
+		t.Fatalf("bigParts = %d; want %d", rpc.bigParts, fileSize/uploadPartSize)
+	}
+	if rpc.maxPartSize != uploadPartSize {
+		t.Fatalf("maxPartSize = %d; want %d", rpc.maxPartSize, uploadPartSize)
+	}
+	if completedBytes.Load() != fileSize {
+		t.Fatalf("completedBytes = %d; want %d", completedBytes.Load(), fileSize)
 	}
 }

@@ -111,6 +111,7 @@ Settings commands and callbacks are strictly restricted to the bot owner (`OWNER
 | `TG_BATCH_SIZE` | `int` | `15` | Live | Max uploads sent before cooldown delay is triggered |
 | `TG_BATCH_COOLDOWN_S` | `duration` | `20s` | Live | Cooldown duration between upload batches |
 | `TG_UPLOAD_MAX_RETRIES` | `int` | `3` | Live | Max retries for transient Telegram upload failures |
+| `TG_UPLOAD_POOL_SIZE` | `int` | `12` | Restart Required | Dedicated MTProto upload connection pool size to home DC |
 | `SHOW_SYSTEM_STATS_ON_JOB_CARD` | `bool` | `true` | Live | Display CPU, RAM and disk usage on active job status cards |
 | `RENAME_MAX_BATCH` | `int` | `200` | Live | Maximum files processed in a single /rename batch |
 | `RENAME_SESSION_TTL` | `duration` | `30m` | Live | Inactivity timeout for interactive rename sessions |

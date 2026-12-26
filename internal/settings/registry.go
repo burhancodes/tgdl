@@ -1,9 +1,13 @@
 package settings
 
 import (
+	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/burhanverse/tgdl/internal/config"
 )
 
 var defaultSpecs = []*Spec{
@@ -132,6 +136,25 @@ var defaultSpecs = []*Spec{
 		Max:         10,
 		Apply:       ApplyLive,
 		Validate:    ValidateIntRange(0, 10),
+	},
+	{
+		Key:         "TG_UPLOAD_POOL_SIZE",
+		Group:       GroupTelegram,
+		Description: "Dedicated MTProto upload connection pool size to home DC",
+		Type:        "int",
+		Default:     "12",
+		Min:         1,
+		Max:         32,
+		Apply:       ApplyRestart,
+		Validate:    ValidateIntRange(1, 32),
+		OnChange: func(c *config.Config, s string) error {
+			n, err := strconv.Atoi(strings.TrimSpace(s))
+			if err != nil || n < 1 || n > 32 {
+				return errors.New("must be between 1 and 32")
+			}
+			c.TGUploadPoolSize = n
+			return nil
+		},
 	},
 	{
 		Key:         "SHOW_SYSTEM_STATS_ON_JOB_CARD",

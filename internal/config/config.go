@@ -66,6 +66,7 @@ type Config struct {
 	TGBatchSize        int
 	TGBatchCooldown    time.Duration
 	TGUploadMaxRetries int
+	TGUploadPoolSize   int
 	MaxConcurrentDL    int
 	MaxConcurrentUL    int
 	MaxConcurrentHeavy int
@@ -167,6 +168,7 @@ func Load() (*Config, error) {
 		TGBatchSize:        envInt("TG_BATCH_SIZE", 15),
 		TGBatchCooldown:    envSeconds("TG_BATCH_COOLDOWN_S", 20),
 		TGUploadMaxRetries: envInt("TG_UPLOAD_MAX_RETRIES", 3),
+		TGUploadPoolSize:   clampUploadPoolSize(envInt("TG_UPLOAD_POOL_SIZE", 12)),
 		MaxConcurrentDL:    max(1, envInt("TG_MAX_CONCURRENT_DOWNLOADS", 1)),
 		MaxConcurrentUL:    max(1, envInt("TG_MAX_CONCURRENT_UPLOADS", 1)),
 		MaxConcurrentHeavy: max(1, envInt("TG_MAX_CONCURRENT_HEAVY", 1)),
@@ -317,6 +319,16 @@ func envInt(key string, def int) int {
 		return v
 	}
 	return def
+}
+
+func clampUploadPoolSize(n int) int {
+	if n <= 0 {
+		return 12
+	}
+	if n > 32 {
+		return 32
+	}
+	return n
 }
 
 func envInt64(key string, def int64) int64 {

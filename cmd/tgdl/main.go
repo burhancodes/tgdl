@@ -72,11 +72,19 @@ func run() error {
 	authz := auth.New(cfg)
 	authz.WarnIfUnrestricted()
 
+	reg := settings.NewRegistry()
+	setStore := settings.NewStore(cfg.DataDir, filepath.Join(".", ".env"), cfg.SettingsWriteEnv, cfg.SettingsEncryptionKey, reg)
+	setMgr, err := settings.NewManager(cfg, reg, setStore)
+	if err != nil {
+		slog.Warn("could not load settings manager", "err", err)
+	}
+
 	mtConfig := tg.MTProtoConfig{
-		APIID:    cfg.APIID,
-		APIHash:  cfg.APIHash,
-		BotToken: cfg.BotToken,
-		DataDir:  cfg.DataDir,
+		APIID:          cfg.APIID,
+		APIHash:        cfg.APIHash,
+		BotToken:       cfg.BotToken,
+		DataDir:        cfg.DataDir,
+		UploadPoolSize: cfg.TGUploadPoolSize,
 	}
 	client := tg.NewMTProto(mtConfig, st.DB())
 
@@ -93,12 +101,7 @@ func run() error {
 		Aria: aria,
 	}
 	mgr := jobs.NewManager(deps, lim)
-	reg := settings.NewRegistry()
-	setStore := settings.NewStore(cfg.DataDir, filepath.Join(".", ".env"), cfg.SettingsWriteEnv, cfg.SettingsEncryptionKey, reg)
-	setMgr, err := settings.NewManager(cfg, reg, setStore)
-	if err != nil {
-		slog.Warn("could not load settings manager", "err", err)
-	} else {
+	if setMgr != nil {
 		registerLiveSettingsHooks(setMgr, cfg, mgr, aria)
 	}
 

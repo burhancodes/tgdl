@@ -85,6 +85,7 @@ Configure access control and security policies in `.env`:
 - `TG_ALBUM_MAX_BYTES`: Maximum combined size of a batch to send as an album (default `67108864` = 64 MiB). Batches exceeding this threshold are split or sent individually.
 - `TG_UPLOAD_DELAY_MIN` / `TG_UPLOAD_DELAY_MAX`: Random delay range between individual file uploads.
 - `TG_BATCH_SIZE`: Number of files uploaded before triggering `TG_BATCH_COOLDOWN_S`.
+- `TG_UPLOAD_POOL_SIZE`: Dedicated MTProto upload connection pool size to the home DC (default `12`; benchmark values such as `8`–`16`, restart required).
 - `PIN_STATUS_MESSAGE`: Automatically pin active job status cards in chat, and unpin upon completion/failure/cancellation (default `true`).
 
 ---
@@ -112,7 +113,7 @@ Configure access control and security policies in `.env`:
 ## MTProto Standalone Transport
 
 tgdl connects directly to Telegram DCs using native MTProto (`gotd/td`).
-All file transfers (up to 2,000 MiB / 2 GiB) are streamed in fixed 512 KiB parts directly from/to disk with zero whole-file memory accumulation. No external Bot API container is required.
+Uploads stream 512 KiB chunks directly from disk across `client.Uploader()`'s dedicated home-DC media-only connection pool (`TG_UPLOAD_POOL_SIZE`, default `12`) with zero whole-file memory accumulation. Downloads also stream in fixed 512 KiB parts directly to disk. No external Bot API container is required.
 
 ---
 

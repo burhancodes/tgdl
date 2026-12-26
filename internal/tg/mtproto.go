@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,11 +16,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf16"
 
+	"github.com/gotd/td/bin"
 	"github.com/gotd/td/crypto"
 	"github.com/gotd/td/fileid"
+	"github.com/gotd/td/proto/codec"
 	"github.com/gotd/td/session"
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/telegram/downloader"
@@ -31,11 +35,20 @@ import (
 	"github.com/gotd/td/tgerr"
 )
 
+const (
+	defaultUploadPoolSize      = 12
+	uploadPartSize             = 512 * 1024
+	singleConnInFlightMaxBytes = 1024 * 1024
+	uploadProgressLogInterval  = 5 * time.Second
+)
+
 type MTProtoConfig struct {
-	APIID    int
-	APIHash  string
-	BotToken string
-	DataDir  string
+	APIID          int
+	APIHash        string
+	BotToken       string
+	DataDir        string
+	UploadPoolSize int
+	NoUpdates      bool
 }
 
 type MTProto struct {
@@ -197,8 +210,21 @@ func NewMTProto(cfg MTProtoConfig, db *sql.DB) *MTProto {
 	peers := NewPeerStore(db)
 	dispatcher := tg.NewUpdateDispatcher()
 
+	poolSize := cfg.UploadPoolSize
+	if poolSize <= 0 {
+		poolSize = defaultUploadPoolSize
+	}
+	cfg.UploadPoolSize = poolSize
+
 	opts := telegram.Options{
-		UpdateHandler: &updateHandler{dispatcher: &dispatcher},
+		UploadPoolSize:    int64(poolSize),
+		FileDCRegularOnly: false,
+		NoUpdates:         cfg.NoUpdates,
+		Middlewares:       []telegram.Middleware{floodLogMiddleware()},
+		OnConnDead:        logConnDead,
+	}
+	if !cfg.NoUpdates {
+		opts.UpdateHandler = &updateHandler{dispatcher: &dispatcher}
 	}
 	if cfg.DataDir != "" {
 		_ = os.MkdirAll(cfg.DataDir, 0755)
@@ -209,7 +235,7 @@ func NewMTProto(cfg MTProtoConfig, db *sql.DB) *MTProto {
 
 	client := telegram.NewClient(cfg.APIID, cfg.APIHash, opts)
 	rawAPI := client.API()
-	sender := message.NewSender(rawAPI)
+	sender := message.NewSender(rawAPI).WithUploader(newClientUploader(client, rawAPI))
 
 	m := &MTProto{
 		cfg:        cfg,
@@ -221,6 +247,26 @@ func NewMTProto(cfg MTProtoConfig, db *sql.DB) *MTProto {
 		ready:      make(chan struct{}),
 	}
 	return m
+}
+
+func fallbackUploadThreads(partSize int) int {
+	if partSize <= 0 {
+		return 1
+	}
+	return max(1, singleConnInFlightMaxBytes/partSize)
+}
+
+func newClientUploader(client *telegram.Client, rawAPI *tg.Client) *uploader.Uploader {
+	if client != nil {
+		return client.Uploader().WithPartSize(uploadPartSize)
+	}
+	return uploader.NewUploader(rawAPI).
+		WithPartSize(uploadPartSize).
+		WithThreads(fallbackUploadThreads(uploadPartSize))
+}
+
+func (m *MTProto) newUploader() *uploader.Uploader {
+	return newClientUploader(m.client, m.rawAPI)
 }
 
 func (m *MTProto) Dispatcher() *tg.UpdateDispatcher {
@@ -377,19 +423,81 @@ func isTransientServerRPC(rpcErr *tgerr.Error) bool {
 	return isTransientServerMessage(rpcErr.Message) || isTransientServerMessage(rpcErr.Type)
 }
 
+func isTransportFlood(err error) bool {
+	if err == nil {
+		return false
+	}
+	var protoErr *codec.ProtocolErr
+	if errors.As(err, &protoErr) {
+		return protoErr.Code == codec.CodeTransportFlood || protoErr.Code == -codec.CodeTransportFlood
+	}
+	var rpcErr *tgerr.Error
+	if errors.As(err, &rpcErr) {
+		if rpcErr.Code == 429 || rpcErr.Code == -429 {
+			return true
+		}
+		upMsg := strings.ToUpper(rpcErr.Message)
+		upType := strings.ToUpper(rpcErr.Type)
+		return strings.Contains(upMsg, "TRANSPORT_FLOOD") || strings.Contains(upType, "TRANSPORT_FLOOD")
+	}
+	return false
+}
+
+func extractFloodWaitSeconds(err error) (int, bool) {
+	if err == nil {
+		return 0, false
+	}
+	if d, ok := tgerr.AsFloodWait(err); ok {
+		return int(d.Seconds()), true
+	}
+	var rpcErr *tgerr.Error
+	if errors.As(err, &rpcErr) && strings.HasPrefix(rpcErr.Message, "FLOOD_WAIT_") {
+		secs, convErr := strconv.Atoi(strings.TrimPrefix(rpcErr.Message, "FLOOD_WAIT_"))
+		if convErr == nil {
+			return secs, true
+		}
+	}
+	return 0, false
+}
+
+func logConnDead(e telegram.ConnDeadEvent) {
+	if isTransportFlood(e.Err) {
+		slog.Warn("telegram mtproto transport flood (-429) disconnect",
+			"dc", e.DC,
+			"conn_kind", e.Kind.String(),
+			"err", e.Err,
+		)
+	}
+}
+
+func floodLogMiddleware() telegram.MiddlewareFunc {
+	return func(next tg.Invoker) telegram.InvokeFunc {
+		return func(ctx context.Context, input bin.Encoder, output bin.Decoder) error {
+			err := next.Invoke(ctx, input, output)
+			if err != nil {
+				if isTransportFlood(err) {
+					slog.Warn("telegram mtproto transport flood (-429)", "err", err)
+				} else if secs, ok := extractFloodWaitSeconds(err); ok {
+					slog.Warn("telegram mtproto flood wait", "retry_after_s", secs, "err", err)
+				}
+			}
+			return err
+		}
+	}
+}
+
 func (m *MTProto) mapError(err error) error {
 	if err == nil {
 		return nil
 	}
-	if d, ok := tgerr.AsFloodWait(err); ok {
-		return &FloodError{Seconds: int(d.Seconds())}
+	if secs, ok := extractFloodWaitSeconds(err); ok {
+		return &FloodError{Seconds: secs}
+	}
+	if isTransportFlood(err) {
+		return &ServerError{Code: 429, Message: "TRANSPORT_FLOOD (-429)"}
 	}
 	var rpcErr *tgerr.Error
 	if errors.As(err, &rpcErr) {
-		if strings.HasPrefix(rpcErr.Message, "FLOOD_WAIT_") {
-			secs, _ := strconv.Atoi(strings.TrimPrefix(rpcErr.Message, "FLOOD_WAIT_"))
-			return &FloodError{Seconds: secs}
-		}
 		if isTransientServerRPC(rpcErr) {
 			return &ServerError{Code: rpcErr.Code, Message: rpcErr.Message}
 		}
@@ -677,13 +785,83 @@ func (m *MTProto) Answer(ctx context.Context, callbackID, text string, alert boo
 }
 
 type uploadProgressTracker struct {
-	fn    ProgressFunc
-	total int64
+	fn            ProgressFunc
+	name          string
+	total         int64
+	start         time.Time
+	lastLogNano   atomic.Int64
+	maxUploaded   atomic.Int64
+	completedOnce atomic.Bool
+}
+
+func newUploadProgressTracker(name string, total int64, fn ProgressFunc) *uploadProgressTracker {
+	now := time.Now()
+	tr := &uploadProgressTracker{
+		fn:    fn,
+		name:  name,
+		total: total,
+		start: now,
+	}
+	tr.lastLogNano.Store(now.UnixNano())
+	return tr
+}
+
+func mibPerSec(bytes int64, elapsed time.Duration) float64 {
+	if bytes <= 0 || elapsed <= 0 {
+		return 0
+	}
+	secs := elapsed.Seconds()
+	if secs <= 0 {
+		return 0
+	}
+	v := (float64(bytes) / (1024 * 1024)) / secs
+	return math.Round(v*100) / 100
 }
 
 func (p *uploadProgressTracker) Chunk(_ context.Context, state uploader.ProgressState) error {
+	total := p.total
+	if total <= 0 && state.Total > 0 {
+		total = state.Total
+	}
+	uploaded := state.Uploaded
+	for {
+		prev := p.maxUploaded.Load()
+		if uploaded <= prev {
+			uploaded = prev
+			break
+		}
+		if p.maxUploaded.CompareAndSwap(prev, uploaded) {
+			break
+		}
+	}
 	if p.fn != nil {
-		p.fn(state.Uploaded, p.total)
+		p.fn(uploaded, total)
+	}
+	if p.start.IsZero() || total <= 0 {
+		return nil
+	}
+	elapsed := time.Since(p.start)
+	if uploaded >= total {
+		if p.completedOnce.CompareAndSwap(false, true) {
+			slog.Info("telegram upload completed",
+				"file", p.name,
+				"bytes", uploaded,
+				"elapsed_ms", elapsed.Milliseconds(),
+				"avg_mib_s", mibPerSec(uploaded, elapsed),
+			)
+		}
+		return nil
+	}
+	nowNano := time.Now().UnixNano()
+	last := p.lastLogNano.Load()
+	if nowNano-last >= int64(uploadProgressLogInterval) && p.lastLogNano.CompareAndSwap(last, nowNano) {
+		slog.Debug("telegram upload progress",
+			"file", p.name,
+			"uploaded_bytes", uploaded,
+			"total_bytes", total,
+			"elapsed_ms", elapsed.Milliseconds(),
+			"avg_mib_s", mibPerSec(uploaded, elapsed),
+		)
 	}
 	return nil
 }
@@ -703,10 +881,12 @@ func (m *MTProto) Upload(ctx context.Context, chatID int64, u Upload) (MessageRe
 	}
 	totalBytes := st.Size()
 
-	up := uploader.NewUploader(m.rawAPI).WithPartSize(512 * 1024)
-	if u.Progress != nil {
-		up = up.WithProgress(&uploadProgressTracker{fn: u.Progress, total: totalBytes})
+	filename := u.FileName
+	if filename == "" {
+		filename = filepath.Base(u.Path)
 	}
+
+	up := m.newUploader().WithProgress(newUploadProgressTracker(filename, totalBytes, u.Progress))
 
 	file, err := up.FromPath(ctx, u.Path)
 	if err != nil {
@@ -716,14 +896,9 @@ func (m *MTProto) Upload(ctx context.Context, chatID int64, u Upload) (MessageRe
 	var thumbFile tg.InputFileClass
 	if u.Thumb != "" {
 		if _, err := os.Stat(u.Thumb); err == nil {
-			tUp := uploader.NewUploader(m.rawAPI).WithPartSize(128 * 1024)
+			tUp := m.newUploader()
 			thumbFile, _ = tUp.FromPath(ctx, u.Thumb)
 		}
-	}
-
-	filename := u.FileName
-	if filename == "" {
-		filename = filepath.Base(u.Path)
 	}
 
 	var doc *message.UploadedDocumentBuilder
@@ -788,15 +963,14 @@ func (m *MTProto) UploadGroup(ctx context.Context, chatID int64, items []GroupIt
 		if err != nil {
 			return nil, err
 		}
-		_ = st
-		up := uploader.NewUploader(m.rawAPI).WithPartSize(512 * 1024)
-		file, err := up.FromPath(ctx, it.Path)
-		if err != nil {
-			return nil, m.mapError(err)
-		}
 		fn := it.FileName
 		if fn == "" {
 			fn = filepath.Base(it.Path)
+		}
+		up := m.newUploader().WithProgress(newUploadProgressTracker(fn, st.Size(), nil))
+		file, err := up.FromPath(ctx, it.Path)
+		if err != nil {
+			return nil, m.mapError(err)
 		}
 		if it.Photo {
 			albumItems = append(albumItems, message.UploadedPhoto(file, html.String(nil, it.Caption)))

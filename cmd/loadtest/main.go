@@ -24,7 +24,19 @@ import (
 	"github.com/burhanverse/tgdl/internal/pacing"
 	"github.com/burhanverse/tgdl/internal/store"
 	"github.com/burhanverse/tgdl/internal/tg"
+	"github.com/gotd/td/telegram/uploader"
+	gotdtg "github.com/gotd/td/tg"
 )
+
+type discardUploaderClient struct{}
+
+func (discardUploaderClient) UploadSaveFilePart(_ context.Context, _ *gotdtg.UploadSaveFilePartRequest) (bool, error) {
+	return true, nil
+}
+
+func (discardUploaderClient) UploadSaveBigFilePart(_ context.Context, _ *gotdtg.UploadSaveBigFilePartRequest) (bool, error) {
+	return true, nil
+}
 
 func main() {
 	govMode := flag.Bool("governor", false, "run disk-governor tight-disk streaming simulation")
@@ -44,15 +56,10 @@ func main() {
 	}
 	filePath := flag.Arg(0)
 
-	f, err := os.Open(filePath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "open file: %v\n", err)
-		os.Exit(1)
-	}
-	defer f.Close()
-
-	buf := make([]byte, 512*1024)
-	if _, err := io.CopyBuffer(io.Discard, f, buf); err != nil {
+	up := uploader.NewUploader(discardUploaderClient{}).
+		WithPartSize(512 * 1024).
+		WithThreads(12)
+	if _, err := up.FromPath(context.Background(), filePath); err != nil {
 		fmt.Fprintf(os.Stderr, "stream failed: %v\n", err)
 		os.Exit(1)
 	}
