@@ -116,3 +116,31 @@ func TestUploadPoolSizeConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestDownloadThreadsConfig(t *testing.T) {
+	cases := []struct {
+		name string
+		val  string
+		want int
+	}{
+		{name: "default", val: "", want: 8},
+		{name: "valid_1", val: "1", want: 1},
+		{name: "valid_12", val: "12", want: 12},
+		{name: "valid_16", val: "16", want: 16},
+		{name: "clamp_zero", val: "0", want: 8},
+		{name: "clamp_negative", val: "-2", want: 8},
+		{name: "clamp_high", val: "32", want: 16},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("TG_DOWNLOAD_THREADS", tc.val)
+			cfg, err := Load()
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if cfg.TGDownloadThreads != tc.want {
+				t.Fatalf("TGDownloadThreads = %d; want %d", cfg.TGDownloadThreads, tc.want)
+			}
+		})
+	}
+}

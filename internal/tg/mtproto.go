@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"math"
 	"os"
@@ -20,6 +19,7 @@ import (
 	"time"
 	"unicode/utf16"
 
+	"github.com/burhanverse/tgdl/internal/fsutil"
 	"github.com/gotd/td/bin"
 	"github.com/gotd/td/crypto"
 	"github.com/gotd/td/fileid"
@@ -36,19 +36,28 @@ import (
 )
 
 const (
-	defaultUploadPoolSize      = 12
-	uploadPartSize             = 512 * 1024
-	singleConnInFlightMaxBytes = 1024 * 1024
-	uploadProgressLogInterval  = 5 * time.Second
+	defaultUploadPoolSize       = 12
+	maxUploadPoolSize           = 32
+	defaultFilePoolSize         = 4
+	defaultDownloadThreads      = 8
+	maxDownloadThreads          = 16
+	downloadSchedulerStart      = 4
+	downloadSchedulerMax        = 16
+	uploadPartSize              = 512 * 1024
+	downloadPartSize            = 512 * 1024
+	singleConnInFlightMaxBytes  = 1024 * 1024
+	uploadProgressLogInterval   = 5 * time.Second
+	downloadProgressLogInterval = 5 * time.Second
 )
 
 type MTProtoConfig struct {
-	APIID          int
-	APIHash        string
-	BotToken       string
-	DataDir        string
-	UploadPoolSize int
-	NoUpdates      bool
+	APIID           int
+	APIHash         string
+	BotToken        string
+	DataDir         string
+	UploadPoolSize  int
+	DownloadThreads int
+	NoUpdates       bool
 }
 
 type MTProto struct {
@@ -206,25 +215,36 @@ func (h *updateHandler) Handle(ctx context.Context, u tg.UpdatesClass) error {
 	}
 }
 
-func NewMTProto(cfg MTProtoConfig, db *sql.DB) *MTProto {
-	peers := NewPeerStore(db)
-	dispatcher := tg.NewUpdateDispatcher()
-
-	poolSize := cfg.UploadPoolSize
-	if poolSize <= 0 {
-		poolSize = defaultUploadPoolSize
+func normalizeMTProtoConfig(cfg MTProtoConfig) MTProtoConfig {
+	if cfg.UploadPoolSize <= 0 {
+		cfg.UploadPoolSize = defaultUploadPoolSize
+	} else if cfg.UploadPoolSize > maxUploadPoolSize {
+		cfg.UploadPoolSize = maxUploadPoolSize
 	}
-	cfg.UploadPoolSize = poolSize
+	if cfg.DownloadThreads <= 0 {
+		cfg.DownloadThreads = defaultDownloadThreads
+	} else if cfg.DownloadThreads > maxDownloadThreads {
+		cfg.DownloadThreads = maxDownloadThreads
+	}
+	return cfg
+}
 
+func buildTelegramOptions(cfg MTProtoConfig, dispatcher *tg.UpdateDispatcher) telegram.Options {
 	opts := telegram.Options{
-		UploadPoolSize:    int64(poolSize),
+		UploadPoolSize:    int64(cfg.UploadPoolSize),
+		FilePoolSize:      defaultFilePoolSize,
 		FileDCRegularOnly: false,
-		NoUpdates:         cfg.NoUpdates,
-		Middlewares:       []telegram.Middleware{floodLogMiddleware()},
-		OnConnDead:        logConnDead,
+		AllowCDN:          true,
+		DownloadScheduler: &downloader.SchedulerOptions{
+			Start: downloadSchedulerStart,
+			Max:   downloadSchedulerMax,
+		},
+		NoUpdates:   cfg.NoUpdates,
+		Middlewares: []telegram.Middleware{floodLogMiddleware()},
+		OnConnDead:  logConnDead,
 	}
-	if !cfg.NoUpdates {
-		opts.UpdateHandler = &updateHandler{dispatcher: &dispatcher}
+	if !cfg.NoUpdates && dispatcher != nil {
+		opts.UpdateHandler = &updateHandler{dispatcher: dispatcher}
 	}
 	if cfg.DataDir != "" {
 		_ = os.MkdirAll(cfg.DataDir, 0755)
@@ -232,6 +252,15 @@ func NewMTProto(cfg MTProtoConfig, db *sql.DB) *MTProto {
 			Path: filepath.Join(cfg.DataDir, "tg_session.json"),
 		}
 	}
+	return opts
+}
+
+func NewMTProto(cfg MTProtoConfig, db *sql.DB) *MTProto {
+	peers := NewPeerStore(db)
+	dispatcher := tg.NewUpdateDispatcher()
+
+	cfg = normalizeMTProtoConfig(cfg)
+	opts := buildTelegramOptions(cfg, &dispatcher)
 
 	client := telegram.NewClient(cfg.APIID, cfg.APIHash, opts)
 	rawAPI := client.API()
@@ -460,6 +489,23 @@ func extractFloodWaitSeconds(err error) (int, bool) {
 	return 0, false
 }
 
+func extractFileMigrateDC(err error) (int, bool) {
+	if err == nil {
+		return 0, false
+	}
+	if rpcErr, ok := tgerr.AsType(err, "FILE_MIGRATE"); ok && rpcErr.Argument > 0 {
+		return rpcErr.Argument, true
+	}
+	var rpcErr *tgerr.Error
+	if errors.As(err, &rpcErr) && strings.HasPrefix(rpcErr.Message, "FILE_MIGRATE_") {
+		dc, convErr := strconv.Atoi(strings.TrimPrefix(rpcErr.Message, "FILE_MIGRATE_"))
+		if convErr == nil && dc > 0 {
+			return dc, true
+		}
+	}
+	return 0, false
+}
+
 func logConnDead(e telegram.ConnDeadEvent) {
 	if isTransportFlood(e.Err) {
 		slog.Warn("telegram mtproto transport flood (-429) disconnect",
@@ -479,10 +525,84 @@ func floodLogMiddleware() telegram.MiddlewareFunc {
 					slog.Warn("telegram mtproto transport flood (-429)", "err", err)
 				} else if secs, ok := extractFloodWaitSeconds(err); ok {
 					slog.Warn("telegram mtproto flood wait", "retry_after_s", secs, "err", err)
+				} else if dc, ok := extractFileMigrateDC(err); ok {
+					slog.Warn("telegram mtproto file migrate", "target_dc", dc, "err", err)
 				}
 			}
 			return err
 		}
+	}
+}
+
+func logDownloadRetry(name string, dc int) downloader.RetryHandler {
+	return func(ev downloader.RetryEvent) {
+		if isTransportFlood(ev.Err) {
+			slog.Warn("telegram download retry on transport flood (-429)",
+				"file", name,
+				"dc", dc,
+				"op", ev.Operation,
+				"attempt", ev.Attempt,
+				"err", ev.Err,
+			)
+			return
+		}
+		if secs, ok := extractFloodWaitSeconds(ev.Err); ok {
+			slog.Warn("telegram download retry on flood wait",
+				"file", name,
+				"dc", dc,
+				"op", ev.Operation,
+				"attempt", ev.Attempt,
+				"retry_after_s", secs,
+				"err", ev.Err,
+			)
+			return
+		}
+		if targetDC, ok := extractFileMigrateDC(ev.Err); ok {
+			slog.Warn("telegram download retry on file migrate",
+				"file", name,
+				"dc", dc,
+				"target_dc", targetDC,
+				"op", ev.Operation,
+				"attempt", ev.Attempt,
+				"err", ev.Err,
+			)
+			return
+		}
+		slog.Debug("telegram download retrying chunk",
+			"file", name,
+			"dc", dc,
+			"op", ev.Operation,
+			"attempt", ev.Attempt,
+			"err", ev.Err,
+		)
+	}
+}
+
+func logDownloadError(name string, dc int, err error) {
+	if isTransportFlood(err) {
+		slog.Warn("telegram download failed with transport flood (-429)",
+			"file", name,
+			"dc", dc,
+			"err", err,
+		)
+		return
+	}
+	if secs, ok := extractFloodWaitSeconds(err); ok {
+		slog.Warn("telegram download failed with flood wait",
+			"file", name,
+			"dc", dc,
+			"retry_after_s", secs,
+			"err", err,
+		)
+		return
+	}
+	if targetDC, ok := extractFileMigrateDC(err); ok {
+		slog.Warn("telegram download failed with file migrate",
+			"file", name,
+			"dc", dc,
+			"target_dc", targetDC,
+			"err", err,
+		)
 	}
 }
 
@@ -995,20 +1115,142 @@ func (m *MTProto) UploadGroup(ctx context.Context, chatID int64, items []GroupIt
 	return refs, nil
 }
 
-type downloadProgressWriter struct {
-	w     io.Writer
-	cur   int64
-	total int64
-	fn    ProgressFunc
+func fallbackDownloadThreads(partSize, requested int) int {
+	limit := fallbackUploadThreads(partSize)
+	if requested > 0 && requested < limit {
+		return requested
+	}
+	return limit
 }
 
-func (pw *downloadProgressWriter) Write(p []byte) (int, error) {
-	n, err := pw.w.Write(p)
-	pw.cur += int64(n)
-	if pw.fn != nil {
-		pw.fn(pw.cur, pw.total)
+func (m *MTProto) downloadThreads() int {
+	if m.cfg.DownloadThreads <= 0 {
+		return defaultDownloadThreads
 	}
-	return n, err
+	if m.cfg.DownloadThreads > maxDownloadThreads {
+		return maxDownloadThreads
+	}
+	return m.cfg.DownloadThreads
+}
+
+func (m *MTProto) newDownloadBuilder(ctx context.Context, loc tg.InputFileLocationClass, dcID int, name string) (*downloader.Builder, error) {
+	threads := m.downloadThreads()
+	if m.client != nil {
+		if dcID > 0 {
+			inv, err := m.client.FileDC(ctx, dcID)
+			if err == nil {
+				b := m.client.DownloadVia(inv, loc).WithThreads(threads)
+				if sched := m.client.DownloadScheduler(dcID); sched != nil {
+					b = b.WithScheduler(sched)
+				}
+				return b, nil
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			slog.Warn("telegram file DC pool unavailable, falling back to default download",
+				"dc", dcID,
+				"file", name,
+				"err", err,
+			)
+		}
+		return m.client.Download(loc).WithThreads(threads), nil
+	}
+	if m.rawAPI == nil {
+		return nil, errors.New("telegram client not initialized")
+	}
+	return downloader.NewDownloader().
+		WithPartSize(downloadPartSize).
+		WithAllowCDN(true).
+		Download(m.rawAPI, loc).
+		WithThreads(fallbackDownloadThreads(downloadPartSize, threads)), nil
+}
+
+type downloadProgressTracker struct {
+	fn            ProgressFunc
+	name          string
+	dc            int
+	total         int64
+	start         time.Time
+	lastLogNano   atomic.Int64
+	maxDownloaded atomic.Int64
+	completedOnce atomic.Bool
+}
+
+func newDownloadProgressTracker(name string, dc int, total int64, fn ProgressFunc) *downloadProgressTracker {
+	now := time.Now()
+	tr := &downloadProgressTracker{
+		fn:    fn,
+		name:  name,
+		dc:    dc,
+		total: total,
+		start: now,
+	}
+	tr.lastLogNano.Store(now.UnixNano())
+	return tr
+}
+
+func (p *downloadProgressTracker) advanceMax(val int64) int64 {
+	for {
+		prev := p.maxDownloaded.Load()
+		if val <= prev {
+			return prev
+		}
+		if p.maxDownloaded.CompareAndSwap(prev, val) {
+			return val
+		}
+	}
+}
+
+func (p *downloadProgressTracker) Update(done, total int64) {
+	resolvedTotal := p.total
+	if resolvedTotal <= 0 && total > 0 {
+		resolvedTotal = total
+	}
+	downloaded := p.advanceMax(done)
+	if p.fn != nil {
+		p.fn(downloaded, resolvedTotal)
+	}
+	if p.start.IsZero() || resolvedTotal <= 0 {
+		return
+	}
+	elapsed := time.Since(p.start)
+	if downloaded >= resolvedTotal {
+		p.logCompleted(downloaded, elapsed)
+		return
+	}
+	nowNano := time.Now().UnixNano()
+	last := p.lastLogNano.Load()
+	if nowNano-last >= int64(downloadProgressLogInterval) && p.lastLogNano.CompareAndSwap(last, nowNano) {
+		slog.Debug("telegram download progress",
+			"file", p.name,
+			"dc", p.dc,
+			"downloaded_bytes", downloaded,
+			"total_bytes", resolvedTotal,
+			"elapsed_ms", elapsed.Milliseconds(),
+			"avg_mib_s", mibPerSec(downloaded, elapsed),
+		)
+	}
+}
+
+func (p *downloadProgressTracker) Complete(finalBytes int64) {
+	if p.start.IsZero() {
+		return
+	}
+	bytes := p.advanceMax(finalBytes)
+	p.logCompleted(bytes, time.Since(p.start))
+}
+
+func (p *downloadProgressTracker) logCompleted(bytes int64, elapsed time.Duration) {
+	if p.completedOnce.CompareAndSwap(false, true) {
+		slog.Info("telegram download completed",
+			"file", p.name,
+			"dc", p.dc,
+			"bytes", bytes,
+			"elapsed_ms", elapsed.Milliseconds(),
+			"avg_mib_s", mibPerSec(bytes, elapsed),
+		)
+	}
 }
 
 func (m *MTProto) Download(ctx context.Context, f FileRef, destDir string, progress ProgressFunc) (string, error) {
@@ -1031,24 +1273,52 @@ func (m *MTProto) Download(ctx context.Context, f FileRef, destDir string, progr
 	if name == "" {
 		name = fmt.Sprintf("file_%d", time.Now().UnixNano())
 	}
-	destPath := filepath.Join(destDir, name)
-	destFile, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	fn := fsutil.NewFileName(name)
+	destPath, err := fsutil.SafeJoin(destDir, fn.Disk)
 	if err != nil {
 		return "", err
 	}
-	defer destFile.Close()
-
-	pw := &downloadProgressWriter{
-		w:     destFile,
-		total: f.Size,
-		fn:    progress,
+	partBase := fn.Disk
+	if len([]byte(partBase))+5 > 255 {
+		partBase = strings.TrimRight(fsutil.TruncateUTF8(partBase, 250), " .")
+		if partBase == "" {
+			partBase = fmt.Sprintf("file_%d", time.Now().UnixNano())
+		}
+	}
+	partPath, err := fsutil.SafeJoin(destDir, partBase+".part")
+	if err != nil {
+		return "", err
 	}
 
-	d := downloader.NewDownloader().WithPartSize(512 * 1024)
-	if _, err := d.Download(m.rawAPI, loc).Stream(ctx, pw); err != nil {
-		_ = os.Remove(destPath)
+	b, err := m.newDownloadBuilder(ctx, loc, fid.DC, fn.Display)
+	if err != nil {
 		return "", m.mapError(err)
 	}
+	if f.Size > 0 {
+		b = b.WithSize(f.Size)
+	}
+
+	tracker := newDownloadProgressTracker(fn.Display, fid.DC, f.Size, progress)
+	b = b.WithProgress(tracker.Update).
+		WithRetryHandler(logDownloadRetry(fn.Display, fid.DC))
+
+	if _, err := b.ToPath(ctx, partPath); err != nil {
+		_ = os.Remove(partPath)
+		logDownloadError(fn.Display, fid.DC, err)
+		return "", m.mapError(err)
+	}
+	if err := os.Rename(partPath, destPath); err != nil {
+		_ = os.Remove(partPath)
+		return "", err
+	}
+
+	finalBytes := f.Size
+	if finalBytes <= 0 {
+		if st, statErr := os.Stat(destPath); statErr == nil {
+			finalBytes = st.Size()
+		}
+	}
+	tracker.Complete(finalBytes)
 	return destPath, nil
 }
 

@@ -80,11 +80,12 @@ func run() error {
 	}
 
 	mtConfig := tg.MTProtoConfig{
-		APIID:          cfg.APIID,
-		APIHash:        cfg.APIHash,
-		BotToken:       cfg.BotToken,
-		DataDir:        cfg.DataDir,
-		UploadPoolSize: cfg.TGUploadPoolSize,
+		APIID:           cfg.APIID,
+		APIHash:         cfg.APIHash,
+		BotToken:        cfg.BotToken,
+		DataDir:         cfg.DataDir,
+		UploadPoolSize:  cfg.TGUploadPoolSize,
+		DownloadThreads: cfg.TGDownloadThreads,
 	}
 	client := tg.NewMTProto(mtConfig, st.DB())
 

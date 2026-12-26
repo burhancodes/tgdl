@@ -157,6 +157,15 @@ func TestRegistryValidation(t *testing.T) {
 	if err := reg.Validate("TG_ALBUM_MAX_BYTES", "3G"); err == nil {
 		t.Errorf("expected error for album size exceeding 2G limit")
 	}
+	if err := reg.Validate("TG_DOWNLOAD_THREADS", "0"); err == nil {
+		t.Errorf("expected error for TG_DOWNLOAD_THREADS 0")
+	}
+	if err := reg.Validate("TG_DOWNLOAD_THREADS", "17"); err == nil {
+		t.Errorf("expected error for TG_DOWNLOAD_THREADS 17")
+	}
+	if err := reg.Validate("TG_DOWNLOAD_THREADS", "8"); err != nil {
+		t.Errorf("unexpected error for TG_DOWNLOAD_THREADS 8: %v", err)
+	}
 }
 
 func TestEnvExampleKeys(t *testing.T) {

@@ -157,6 +157,25 @@ var defaultSpecs = []*Spec{
 		},
 	},
 	{
+		Key:         "TG_DOWNLOAD_THREADS",
+		Group:       GroupTelegram,
+		Description: "Concurrent chunk download workers per MTProto file transfer",
+		Type:        "int",
+		Default:     "8",
+		Min:         1,
+		Max:         16,
+		Apply:       ApplyRestart,
+		Validate:    ValidateIntRange(1, 16),
+		OnChange: func(c *config.Config, s string) error {
+			n, err := strconv.Atoi(strings.TrimSpace(s))
+			if err != nil || n < 1 || n > 16 {
+				return errors.New("must be between 1 and 16")
+			}
+			c.TGDownloadThreads = n
+			return nil
+		},
+	},
+	{
 		Key:         "SHOW_SYSTEM_STATS_ON_JOB_CARD",
 		Group:       GroupTelegram,
 		Description: "Display CPU, RAM and disk usage on active job status cards",
