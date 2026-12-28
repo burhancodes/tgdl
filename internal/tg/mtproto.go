@@ -521,12 +521,13 @@ func floodLogMiddleware() telegram.MiddlewareFunc {
 		return func(ctx context.Context, input bin.Encoder, output bin.Decoder) error {
 			err := next.Invoke(ctx, input, output)
 			if err != nil {
+				method := telegram.MethodName(input)
 				if isTransportFlood(err) {
-					slog.Warn("telegram mtproto transport flood (-429)", "err", err)
+					slog.Warn("telegram mtproto transport flood (-429)", "method", method, "err", err)
 				} else if secs, ok := extractFloodWaitSeconds(err); ok {
-					slog.Warn("telegram mtproto flood wait", "retry_after_s", secs, "err", err)
+					slog.Warn("telegram mtproto flood wait", "method", method, "retry_after_s", secs, "err", err)
 				} else if dc, ok := extractFileMigrateDC(err); ok {
-					slog.Warn("telegram mtproto file migrate", "target_dc", dc, "err", err)
+					slog.Warn("telegram mtproto file migrate", "method", method, "target_dc", dc, "err", err)
 				}
 			}
 			return err

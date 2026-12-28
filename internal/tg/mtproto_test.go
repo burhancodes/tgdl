@@ -643,23 +643,29 @@ func TestTransportFloodAndFloodWaitLogging(t *testing.T) {
 	buf.Reset()
 	mw := floodLogMiddleware()
 	invFlood := mw.Handle(stubInvoker{err: &codec.ProtocolErr{Code: codec.CodeTransportFlood}})
-	_ = invFlood.Invoke(context.Background(), nil, nil)
-	if !strings.Contains(buf.String(), "transport flood (-429)") {
-		t.Fatalf("expected transport flood middleware log, got %q", buf.String())
+	_ = invFlood.Invoke(context.Background(), &tg.UploadSaveBigFilePartRequest{}, nil)
+	if !strings.Contains(buf.String(), "transport flood (-429)") || !strings.Contains(buf.String(), "method=upload.saveBigFilePart") {
+		t.Fatalf("expected transport flood middleware log with method=upload.saveBigFilePart, got %q", buf.String())
 	}
 
 	buf.Reset()
 	invWait := mw.Handle(stubInvoker{err: &tgerr.Error{Code: 420, Message: "FLOOD_WAIT_17"}})
-	_ = invWait.Invoke(context.Background(), nil, nil)
-	if !strings.Contains(buf.String(), "flood wait") || !strings.Contains(buf.String(), "retry_after_s=17") {
-		t.Fatalf("expected flood wait middleware log with retry_after_s=17, got %q", buf.String())
+	_ = invWait.Invoke(context.Background(), &tg.UploadGetFileRequest{}, nil)
+	if !strings.Contains(buf.String(), "flood wait") || !strings.Contains(buf.String(), "retry_after_s=17") || !strings.Contains(buf.String(), "method=upload.getFile") {
+		t.Fatalf("expected flood wait middleware log with retry_after_s=17 and method=upload.getFile, got %q", buf.String())
 	}
 
 	buf.Reset()
 	invMig := mw.Handle(stubInvoker{err: tgerr.New(303, "FILE_MIGRATE_4")})
-	_ = invMig.Invoke(context.Background(), nil, nil)
-	if !strings.Contains(buf.String(), "file migrate") || !strings.Contains(buf.String(), "target_dc=4") {
-		t.Fatalf("expected file migrate middleware log with target_dc=4, got %q", buf.String())
+	_ = invMig.Invoke(context.Background(), &tg.UploadGetFileRequest{}, nil)
+	if !strings.Contains(buf.String(), "file migrate") || !strings.Contains(buf.String(), "target_dc=4") || !strings.Contains(buf.String(), "method=upload.getFile") {
+		t.Fatalf("expected file migrate middleware log with target_dc=4 and method=upload.getFile, got %q", buf.String())
+	}
+
+	buf.Reset()
+	_ = invWait.Invoke(context.Background(), nil, nil)
+	if !strings.Contains(buf.String(), "method=unknown") {
+		t.Fatalf("expected flood wait middleware log with method=unknown, got %q", buf.String())
 	}
 }
 
