@@ -84,9 +84,18 @@ type Client interface {
 	SetChatCommands(ctx context.Context, chatID int64, cmds []Command) error
 }
 
-type FloodError struct{ Seconds int }
+type FloodError struct {
+	Seconds   int
+	Premium   bool
+	Exhausted bool
+}
 
-func (e *FloodError) Error() string { return fmt.Sprintf("telegram flood wait: %ds", e.Seconds) }
+func (e *FloodError) Error() string {
+	if e.Premium {
+		return fmt.Sprintf("telegram flood premium wait: %ds", e.Seconds)
+	}
+	return fmt.Sprintf("telegram flood wait: %ds", e.Seconds)
+}
 
 type BadRequestError struct{ Message string }
 
@@ -110,6 +119,11 @@ func IsFlood(err error) (int, bool) {
 		return fe.Seconds, true
 	}
 	return 0, false
+}
+
+func IsFloodExhausted(err error) bool {
+	var fe *FloodError
+	return errors.As(err, &fe) && fe.Exhausted
 }
 
 func IsBadRequest(err error) (string, bool) {

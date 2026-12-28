@@ -61,17 +61,19 @@ type Config struct {
 	GlobalSpeedLimit string
 	HLSTimeout       time.Duration
 
-	TGUploadDelayMin   time.Duration
-	TGUploadDelayMax   time.Duration
-	TGBatchSize        int
-	TGBatchCooldown    time.Duration
-	TGUploadMaxRetries int
-	TGUploadPoolSize   int
-	TGDownloadThreads  int
-	MaxConcurrentDL    int
-	MaxConcurrentUL    int
-	MaxConcurrentHeavy int
-	AlbumMaxTotalBytes int64
+	TGUploadDelayMin            time.Duration
+	TGUploadDelayMax            time.Duration
+	TGBatchSize                 int
+	TGBatchCooldown             time.Duration
+	TGUploadMaxRetries          int
+	TGUploadThreads             int
+	TGDownloadThreads           int
+	TGMaxInFlightUploadChunks   int
+	TGMaxInFlightDownloadChunks int
+	MaxConcurrentDL             int
+	MaxConcurrentUL             int
+	MaxConcurrentHeavy          int
+	AlbumMaxTotalBytes          int64
 
 	ExtractThreads   int
 	ArchiveThreads   int
@@ -164,17 +166,19 @@ func Load() (*Config, error) {
 		GlobalSpeedLimit: envStr("GLOBAL_DOWNLOAD_SPEED_LIMIT", "20M"),
 		HLSTimeout:       envSeconds("HLS_DOWNLOAD_TIMEOUT", 300),
 
-		TGUploadDelayMin:   envSeconds("TG_UPLOAD_DELAY_MIN", 3.0),
-		TGUploadDelayMax:   envSeconds("TG_UPLOAD_DELAY_MAX", 5.0),
-		TGBatchSize:        envInt("TG_BATCH_SIZE", 15),
-		TGBatchCooldown:    envSeconds("TG_BATCH_COOLDOWN_S", 20),
-		TGUploadMaxRetries: envInt("TG_UPLOAD_MAX_RETRIES", 3),
-		TGUploadPoolSize:   clampUploadPoolSize(envInt("TG_UPLOAD_POOL_SIZE", 12)),
-		TGDownloadThreads:  clampDownloadThreads(envInt("TG_DOWNLOAD_THREADS", 8)),
-		MaxConcurrentDL:    max(1, envInt("TG_MAX_CONCURRENT_DOWNLOADS", 1)),
-		MaxConcurrentUL:    max(1, envInt("TG_MAX_CONCURRENT_UPLOADS", 1)),
-		MaxConcurrentHeavy: max(1, envInt("TG_MAX_CONCURRENT_HEAVY", 1)),
-		AlbumMaxTotalBytes: envInt64("TG_ALBUM_MAX_BYTES", 64*1024*1024),
+		TGUploadDelayMin:            envSeconds("TG_UPLOAD_DELAY_MIN", 3.0),
+		TGUploadDelayMax:            envSeconds("TG_UPLOAD_DELAY_MAX", 5.0),
+		TGBatchSize:                 envInt("TG_BATCH_SIZE", 15),
+		TGBatchCooldown:             envSeconds("TG_BATCH_COOLDOWN_S", 20),
+		TGUploadMaxRetries:          envInt("TG_UPLOAD_MAX_RETRIES", 3),
+		TGUploadThreads:             clampUploadThreads(envInt("TG_UPLOAD_THREADS", 4)),
+		TGDownloadThreads:           clampDownloadThreads(envInt("TG_DOWNLOAD_THREADS", 4)),
+		TGMaxInFlightUploadChunks:   clampInFlightChunks(envInt("TG_MAX_INFLIGHT_UPLOAD_CHUNKS", 6)),
+		TGMaxInFlightDownloadChunks: clampInFlightChunks(envInt("TG_MAX_INFLIGHT_DOWNLOAD_CHUNKS", 6)),
+		MaxConcurrentDL:             max(1, envInt("TG_MAX_CONCURRENT_DOWNLOADS", 1)),
+		MaxConcurrentUL:             max(1, envInt("TG_MAX_CONCURRENT_UPLOADS", 1)),
+		MaxConcurrentHeavy:          max(1, envInt("TG_MAX_CONCURRENT_HEAVY", 1)),
+		AlbumMaxTotalBytes:          envInt64("TG_ALBUM_MAX_BYTES", 64*1024*1024),
 
 		ExtractThreads:   max(1, envInt("EXTRACT_THREADS", 2)),
 		ArchiveThreads:   max(1, envInt("ARCHIVE_THREADS", 2)),
@@ -323,22 +327,32 @@ func envInt(key string, def int) int {
 	return def
 }
 
-func clampUploadPoolSize(n int) int {
+func clampUploadThreads(n int) int {
 	if n <= 0 {
-		return 12
+		return 4
 	}
-	if n > 32 {
-		return 32
+	if n > 16 {
+		return 16
 	}
 	return n
 }
 
 func clampDownloadThreads(n int) int {
 	if n <= 0 {
-		return 8
+		return 4
 	}
 	if n > 16 {
 		return 16
+	}
+	return n
+}
+
+func clampInFlightChunks(n int) int {
+	if n <= 0 {
+		return 6
+	}
+	if n > 32 {
+		return 32
 	}
 	return n
 }

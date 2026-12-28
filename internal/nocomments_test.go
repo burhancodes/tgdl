@@ -105,6 +105,8 @@ func TestNoComments(t *testing.T) {
 		"internal/store/store_test.go",
 		"internal/tg/mtproto.go",
 		"internal/tg/mtproto_test.go",
+		"internal/tg/rpcguard.go",
+		"internal/tg/rpcguard_test.go",
 		"internal/tg/tg.go",
 		"internal/torrent/aria2.go",
 		"internal/torrent/aria2_test.go",

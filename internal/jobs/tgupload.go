@@ -229,6 +229,9 @@ func (u *tgUploader) uploadWithMaxServerAttempts(ctx context.Context, chatID int
 		if _, bad := tg.IsBadRequest(err); bad {
 			return nextAsDoc, err
 		}
+		if _, isFlood := tg.IsFlood(err); isFlood {
+			return asDoc, err
+		}
 		if se, ok := tg.IsServerError(err); ok {
 			serverAttempts++
 			u.bump(0.25)
@@ -321,6 +324,13 @@ func (u *tgUploader) uploadOnce(ctx context.Context, chatID int64, path string, 
 			}
 			u.bump(-0.05)
 			return asDoc || (force && isImage), nil
+		}
+		if tg.IsFloodExhausted(err) {
+			secs, _ := tg.IsFlood(err)
+			slog.Warn("telegram flood wait exhausted on upload; not restarting", "file", filepath.Base(path), "seconds", secs)
+			u.lim.NotifyFloodWait(secs, chatID)
+			u.bump(0.5)
+			return asDoc, err
 		}
 		if secs, ok := tg.IsFlood(err); ok && flood < 5 {
 			slog.Warn("telegram flood wait on upload", "seconds", secs)
@@ -510,6 +520,12 @@ func (u *tgUploader) UploadGroupWithNames(ctx context.Context, chatID int64, fil
 				slog.Warn("album upload failed after body was fully sent; not falling back to single uploads", "err", err)
 				return asDoc, err
 			}
+			if tg.IsFloodExhausted(err) {
+				secs, _ := tg.IsFlood(err)
+				slog.Warn("telegram flood wait exhausted on album upload; not restarting or falling back", "seconds", secs)
+				u.lim.NotifyFloodWait(secs, chatID)
+				return asDoc, err
+			}
 			if secs, ok := tg.IsFlood(err); ok && !floodRetried {
 				floodRetried = true
 				u.lim.NotifyFloodWait(secs, chatID)
@@ -535,6 +551,9 @@ func (u *tgUploader) UploadGroupWithNames(ctx context.Context, chatID int64, fil
 			break
 		}
 		if err != nil {
+			if _, isFlood := tg.IsFlood(err); isFlood {
+				return asDoc, err
+			}
 			slog.Warn("album upload failed; falling back to single uploads", "err", err)
 			for k, f := range batchFiles {
 				var e error

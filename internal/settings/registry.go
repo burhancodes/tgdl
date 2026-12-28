@@ -138,21 +138,21 @@ var defaultSpecs = []*Spec{
 		Validate:    ValidateIntRange(0, 10),
 	},
 	{
-		Key:         "TG_UPLOAD_POOL_SIZE",
+		Key:         "TG_UPLOAD_THREADS",
 		Group:       GroupTelegram,
-		Description: "Dedicated MTProto upload connection pool size to home DC",
+		Description: "Concurrent chunk upload workers per MTProto file transfer",
 		Type:        "int",
-		Default:     "12",
+		Default:     "4",
 		Min:         1,
-		Max:         32,
+		Max:         16,
 		Apply:       ApplyRestart,
-		Validate:    ValidateIntRange(1, 32),
+		Validate:    ValidateIntRange(1, 16),
 		OnChange: func(c *config.Config, s string) error {
 			n, err := strconv.Atoi(strings.TrimSpace(s))
-			if err != nil || n < 1 || n > 32 {
-				return errors.New("must be between 1 and 32")
+			if err != nil || n < 1 || n > 16 {
+				return errors.New("must be between 1 and 16")
 			}
-			c.TGUploadPoolSize = n
+			c.TGUploadThreads = n
 			return nil
 		},
 	},
@@ -161,7 +161,7 @@ var defaultSpecs = []*Spec{
 		Group:       GroupTelegram,
 		Description: "Concurrent chunk download workers per MTProto file transfer",
 		Type:        "int",
-		Default:     "8",
+		Default:     "4",
 		Min:         1,
 		Max:         16,
 		Apply:       ApplyRestart,
@@ -172,6 +172,44 @@ var defaultSpecs = []*Spec{
 				return errors.New("must be between 1 and 16")
 			}
 			c.TGDownloadThreads = n
+			return nil
+		},
+	},
+	{
+		Key:         "TG_MAX_INFLIGHT_UPLOAD_CHUNKS",
+		Group:       GroupTelegram,
+		Description: "Global cap on concurrent MTProto upload chunk requests across all jobs",
+		Type:        "int",
+		Default:     "6",
+		Min:         1,
+		Max:         32,
+		Apply:       ApplyRestart,
+		Validate:    ValidateIntRange(1, 32),
+		OnChange: func(c *config.Config, s string) error {
+			n, err := strconv.Atoi(strings.TrimSpace(s))
+			if err != nil || n < 1 || n > 32 {
+				return errors.New("must be between 1 and 32")
+			}
+			c.TGMaxInFlightUploadChunks = n
+			return nil
+		},
+	},
+	{
+		Key:         "TG_MAX_INFLIGHT_DOWNLOAD_CHUNKS",
+		Group:       GroupTelegram,
+		Description: "Global cap on concurrent MTProto download chunk requests across all jobs",
+		Type:        "int",
+		Default:     "6",
+		Min:         1,
+		Max:         32,
+		Apply:       ApplyRestart,
+		Validate:    ValidateIntRange(1, 32),
+		OnChange: func(c *config.Config, s string) error {
+			n, err := strconv.Atoi(strings.TrimSpace(s))
+			if err != nil || n < 1 || n > 32 {
+				return errors.New("must be between 1 and 32")
+			}
+			c.TGMaxInFlightDownloadChunks = n
 			return nil
 		},
 	},

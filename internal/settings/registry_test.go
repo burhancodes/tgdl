@@ -157,14 +157,41 @@ func TestRegistryValidation(t *testing.T) {
 	if err := reg.Validate("TG_ALBUM_MAX_BYTES", "3G"); err == nil {
 		t.Errorf("expected error for album size exceeding 2G limit")
 	}
+	if err := reg.Validate("TG_UPLOAD_THREADS", "0"); err == nil {
+		t.Errorf("expected error for TG_UPLOAD_THREADS 0")
+	}
+	if err := reg.Validate("TG_UPLOAD_THREADS", "17"); err == nil {
+		t.Errorf("expected error for TG_UPLOAD_THREADS 17")
+	}
+	if err := reg.Validate("TG_UPLOAD_THREADS", "4"); err != nil {
+		t.Errorf("unexpected error for TG_UPLOAD_THREADS 4: %v", err)
+	}
 	if err := reg.Validate("TG_DOWNLOAD_THREADS", "0"); err == nil {
 		t.Errorf("expected error for TG_DOWNLOAD_THREADS 0")
 	}
 	if err := reg.Validate("TG_DOWNLOAD_THREADS", "17"); err == nil {
 		t.Errorf("expected error for TG_DOWNLOAD_THREADS 17")
 	}
-	if err := reg.Validate("TG_DOWNLOAD_THREADS", "8"); err != nil {
-		t.Errorf("unexpected error for TG_DOWNLOAD_THREADS 8: %v", err)
+	if err := reg.Validate("TG_DOWNLOAD_THREADS", "4"); err != nil {
+		t.Errorf("unexpected error for TG_DOWNLOAD_THREADS 4: %v", err)
+	}
+	if err := reg.Validate("TG_MAX_INFLIGHT_UPLOAD_CHUNKS", "0"); err == nil {
+		t.Errorf("expected error for TG_MAX_INFLIGHT_UPLOAD_CHUNKS 0")
+	}
+	if err := reg.Validate("TG_MAX_INFLIGHT_UPLOAD_CHUNKS", "33"); err == nil {
+		t.Errorf("expected error for TG_MAX_INFLIGHT_UPLOAD_CHUNKS 33")
+	}
+	if err := reg.Validate("TG_MAX_INFLIGHT_UPLOAD_CHUNKS", "6"); err != nil {
+		t.Errorf("unexpected error for TG_MAX_INFLIGHT_UPLOAD_CHUNKS 6: %v", err)
+	}
+	if err := reg.Validate("TG_MAX_INFLIGHT_DOWNLOAD_CHUNKS", "0"); err == nil {
+		t.Errorf("expected error for TG_MAX_INFLIGHT_DOWNLOAD_CHUNKS 0")
+	}
+	if err := reg.Validate("TG_MAX_INFLIGHT_DOWNLOAD_CHUNKS", "33"); err == nil {
+		t.Errorf("expected error for TG_MAX_INFLIGHT_DOWNLOAD_CHUNKS 33")
+	}
+	if err := reg.Validate("TG_MAX_INFLIGHT_DOWNLOAD_CHUNKS", "6"); err != nil {
+		t.Errorf("unexpected error for TG_MAX_INFLIGHT_DOWNLOAD_CHUNKS 6: %v", err)
 	}
 }
 

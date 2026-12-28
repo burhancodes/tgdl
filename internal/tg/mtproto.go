@@ -20,7 +20,6 @@ import (
 	"unicode/utf16"
 
 	"github.com/burhanverse/tgdl/internal/fsutil"
-	"github.com/gotd/td/bin"
 	"github.com/gotd/td/crypto"
 	"github.com/gotd/td/fileid"
 	"github.com/gotd/td/proto/codec"
@@ -36,13 +35,6 @@ import (
 )
 
 const (
-	defaultUploadPoolSize       = 12
-	maxUploadPoolSize           = 32
-	defaultFilePoolSize         = 4
-	defaultDownloadThreads      = 8
-	maxDownloadThreads          = 16
-	downloadSchedulerStart      = 4
-	downloadSchedulerMax        = 16
 	uploadPartSize              = 512 * 1024
 	downloadPartSize            = 512 * 1024
 	singleConnInFlightMaxBytes  = 1024 * 1024
@@ -51,13 +43,17 @@ const (
 )
 
 type MTProtoConfig struct {
-	APIID           int
-	APIHash         string
-	BotToken        string
-	DataDir         string
-	UploadPoolSize  int
-	DownloadThreads int
-	NoUpdates       bool
+	APIID                     int
+	APIHash                   string
+	BotToken                  string
+	DataDir                   string
+	UploadThreads             int
+	DownloadThreads           int
+	MaxInFlightUploadChunks   int
+	MaxInFlightDownloadChunks int
+	UploadChunkRate           float64
+	DownloadChunkRate         float64
+	NoUpdates                 bool
 }
 
 type MTProto struct {
@@ -65,6 +61,7 @@ type MTProto struct {
 	client     *telegram.Client
 	rawAPI     *tg.Client
 	sender     *message.Sender
+	guard      *rpcGuard
 	peers      *PeerStore
 	dispatcher tg.UpdateDispatcher
 
@@ -216,32 +213,51 @@ func (h *updateHandler) Handle(ctx context.Context, u tg.UpdatesClass) error {
 }
 
 func normalizeMTProtoConfig(cfg MTProtoConfig) MTProtoConfig {
-	if cfg.UploadPoolSize <= 0 {
-		cfg.UploadPoolSize = defaultUploadPoolSize
-	} else if cfg.UploadPoolSize > maxUploadPoolSize {
-		cfg.UploadPoolSize = maxUploadPoolSize
+	if cfg.UploadThreads <= 0 {
+		cfg.UploadThreads = defaultUploadThreads
+	} else if cfg.UploadThreads > maxUploadThreads {
+		cfg.UploadThreads = maxUploadThreads
 	}
 	if cfg.DownloadThreads <= 0 {
 		cfg.DownloadThreads = defaultDownloadThreads
 	} else if cfg.DownloadThreads > maxDownloadThreads {
 		cfg.DownloadThreads = maxDownloadThreads
 	}
+	if cfg.MaxInFlightUploadChunks <= 0 {
+		cfg.MaxInFlightUploadChunks = defaultMaxInFlightUploadChunks
+	} else if cfg.MaxInFlightUploadChunks > maxInFlightChunks {
+		cfg.MaxInFlightUploadChunks = maxInFlightChunks
+	}
+	if cfg.MaxInFlightDownloadChunks <= 0 {
+		cfg.MaxInFlightDownloadChunks = defaultMaxInFlightDownloadChunks
+	} else if cfg.MaxInFlightDownloadChunks > maxInFlightChunks {
+		cfg.MaxInFlightDownloadChunks = maxInFlightChunks
+	}
+	if cfg.UploadChunkRate < 0 {
+		cfg.UploadChunkRate = 0
+	}
+	if cfg.DownloadChunkRate < 0 {
+		cfg.DownloadChunkRate = 0
+	}
 	return cfg
 }
 
-func buildTelegramOptions(cfg MTProtoConfig, dispatcher *tg.UpdateDispatcher) telegram.Options {
+func buildTelegramOptions(cfg MTProtoConfig, dispatcher *tg.UpdateDispatcher, guard *rpcGuard) telegram.Options {
+	schedStart := min(downloadSchedulerStart, cfg.MaxInFlightDownloadChunks)
 	opts := telegram.Options{
-		UploadPoolSize:    int64(cfg.UploadPoolSize),
-		FilePoolSize:      defaultFilePoolSize,
+		UploadPoolSize:    uploadPoolSize,
+		FilePoolSize:      filePoolSize,
 		FileDCRegularOnly: false,
 		AllowCDN:          true,
 		DownloadScheduler: &downloader.SchedulerOptions{
-			Start: downloadSchedulerStart,
-			Max:   downloadSchedulerMax,
+			Start: schedStart,
+			Max:   cfg.MaxInFlightDownloadChunks,
 		},
-		NoUpdates:   cfg.NoUpdates,
-		Middlewares: []telegram.Middleware{floodLogMiddleware()},
-		OnConnDead:  logConnDead,
+		NoUpdates:  cfg.NoUpdates,
+		OnConnDead: logConnDead,
+	}
+	if guard != nil {
+		opts.Middlewares = []telegram.Middleware{guard.Middleware()}
 	}
 	if !cfg.NoUpdates && dispatcher != nil {
 		opts.UpdateHandler = &updateHandler{dispatcher: dispatcher}
@@ -260,17 +276,24 @@ func NewMTProto(cfg MTProtoConfig, db *sql.DB) *MTProto {
 	dispatcher := tg.NewUpdateDispatcher()
 
 	cfg = normalizeMTProtoConfig(cfg)
-	opts := buildTelegramOptions(cfg, &dispatcher)
+	guard := newRPCGuard(rpcGuardOptions{
+		maxInFlightUpload:   cfg.MaxInFlightUploadChunks,
+		maxInFlightDownload: cfg.MaxInFlightDownloadChunks,
+		uploadRate:          cfg.UploadChunkRate,
+		downloadRate:        cfg.DownloadChunkRate,
+	})
+	opts := buildTelegramOptions(cfg, &dispatcher, guard)
 
 	client := telegram.NewClient(cfg.APIID, cfg.APIHash, opts)
 	rawAPI := client.API()
-	sender := message.NewSender(rawAPI).WithUploader(newClientUploader(client, rawAPI))
+	sender := message.NewSender(rawAPI).WithUploader(newClientUploader(client, rawAPI, cfg.UploadThreads))
 
 	m := &MTProto{
 		cfg:        cfg,
 		client:     client,
 		rawAPI:     rawAPI,
 		sender:     sender,
+		guard:      guard,
 		peers:      peers,
 		dispatcher: dispatcher,
 		ready:      make(chan struct{}),
@@ -285,9 +308,14 @@ func fallbackUploadThreads(partSize int) int {
 	return max(1, singleConnInFlightMaxBytes/partSize)
 }
 
-func newClientUploader(client *telegram.Client, rawAPI *tg.Client) *uploader.Uploader {
+func newClientUploader(client *telegram.Client, rawAPI *tg.Client, threads int) *uploader.Uploader {
+	if threads <= 0 {
+		threads = defaultUploadThreads
+	} else if threads > maxUploadThreads {
+		threads = maxUploadThreads
+	}
 	if client != nil {
-		return client.Uploader().WithPartSize(uploadPartSize)
+		return client.Uploader().WithPartSize(uploadPartSize).WithThreads(threads)
 	}
 	return uploader.NewUploader(rawAPI).
 		WithPartSize(uploadPartSize).
@@ -295,7 +323,7 @@ func newClientUploader(client *telegram.Client, rawAPI *tg.Client) *uploader.Upl
 }
 
 func (m *MTProto) newUploader() *uploader.Uploader {
-	return newClientUploader(m.client, m.rawAPI)
+	return newClientUploader(m.client, m.rawAPI, m.cfg.UploadThreads)
 }
 
 func (m *MTProto) Dispatcher() *tg.UpdateDispatcher {
@@ -473,20 +501,8 @@ func isTransportFlood(err error) bool {
 }
 
 func extractFloodWaitSeconds(err error) (int, bool) {
-	if err == nil {
-		return 0, false
-	}
-	if d, ok := tgerr.AsFloodWait(err); ok {
-		return int(d.Seconds()), true
-	}
-	var rpcErr *tgerr.Error
-	if errors.As(err, &rpcErr) && strings.HasPrefix(rpcErr.Message, "FLOOD_WAIT_") {
-		secs, convErr := strconv.Atoi(strings.TrimPrefix(rpcErr.Message, "FLOOD_WAIT_"))
-		if convErr == nil {
-			return secs, true
-		}
-	}
-	return 0, false
+	fw, ok := extractFloodWaitInfo(err)
+	return fw.Seconds, ok
 }
 
 func extractFileMigrateDC(err error) (int, bool) {
@@ -511,27 +527,8 @@ func logConnDead(e telegram.ConnDeadEvent) {
 		slog.Warn("telegram mtproto transport flood (-429) disconnect",
 			"dc", e.DC,
 			"conn_kind", e.Kind.String(),
-			"err", e.Err,
+			"err", errString(e.Err),
 		)
-	}
-}
-
-func floodLogMiddleware() telegram.MiddlewareFunc {
-	return func(next tg.Invoker) telegram.InvokeFunc {
-		return func(ctx context.Context, input bin.Encoder, output bin.Decoder) error {
-			err := next.Invoke(ctx, input, output)
-			if err != nil {
-				method := telegram.MethodName(input)
-				if isTransportFlood(err) {
-					slog.Warn("telegram mtproto transport flood (-429)", "method", method, "err", err)
-				} else if secs, ok := extractFloodWaitSeconds(err); ok {
-					slog.Warn("telegram mtproto flood wait", "method", method, "retry_after_s", secs, "err", err)
-				} else if dc, ok := extractFileMigrateDC(err); ok {
-					slog.Warn("telegram mtproto file migrate", "method", method, "target_dc", dc, "err", err)
-				}
-			}
-			return err
-		}
 	}
 }
 
@@ -543,18 +540,19 @@ func logDownloadRetry(name string, dc int) downloader.RetryHandler {
 				"dc", dc,
 				"op", ev.Operation,
 				"attempt", ev.Attempt,
-				"err", ev.Err,
+				"err", errString(ev.Err),
 			)
 			return
 		}
-		if secs, ok := extractFloodWaitSeconds(ev.Err); ok {
+		if fw, ok := extractFloodWaitInfo(ev.Err); ok {
 			slog.Warn("telegram download retry on flood wait",
 				"file", name,
 				"dc", dc,
 				"op", ev.Operation,
 				"attempt", ev.Attempt,
-				"retry_after_s", secs,
-				"err", ev.Err,
+				"retry_after_s", fw.Seconds,
+				"premium", fw.Premium,
+				"err", errString(ev.Err),
 			)
 			return
 		}
@@ -565,7 +563,7 @@ func logDownloadRetry(name string, dc int) downloader.RetryHandler {
 				"target_dc", targetDC,
 				"op", ev.Operation,
 				"attempt", ev.Attempt,
-				"err", ev.Err,
+				"err", errString(ev.Err),
 			)
 			return
 		}
@@ -574,7 +572,7 @@ func logDownloadRetry(name string, dc int) downloader.RetryHandler {
 			"dc", dc,
 			"op", ev.Operation,
 			"attempt", ev.Attempt,
-			"err", ev.Err,
+			"err", errString(ev.Err),
 		)
 	}
 }
@@ -584,16 +582,17 @@ func logDownloadError(name string, dc int, err error) {
 		slog.Warn("telegram download failed with transport flood (-429)",
 			"file", name,
 			"dc", dc,
-			"err", err,
+			"err", errString(err),
 		)
 		return
 	}
-	if secs, ok := extractFloodWaitSeconds(err); ok {
+	if fw, ok := extractFloodWaitInfo(err); ok {
 		slog.Warn("telegram download failed with flood wait",
 			"file", name,
 			"dc", dc,
-			"retry_after_s", secs,
-			"err", err,
+			"retry_after_s", fw.Seconds,
+			"premium", fw.Premium,
+			"err", errString(err),
 		)
 		return
 	}
@@ -602,7 +601,7 @@ func logDownloadError(name string, dc int, err error) {
 			"file", name,
 			"dc", dc,
 			"target_dc", targetDC,
-			"err", err,
+			"err", errString(err),
 		)
 	}
 }
@@ -611,8 +610,12 @@ func (m *MTProto) mapError(err error) error {
 	if err == nil {
 		return nil
 	}
-	if secs, ok := extractFloodWaitSeconds(err); ok {
-		return &FloodError{Seconds: secs}
+	var fe *FloodError
+	if errors.As(err, &fe) {
+		return fe
+	}
+	if fw, ok := extractFloodWaitInfo(err); ok {
+		return &FloodError{Seconds: fw.Seconds, Premium: fw.Premium}
 	}
 	if isTransportFlood(err) {
 		return &ServerError{Code: 429, Message: "TRANSPORT_FLOOD (-429)"}
@@ -1022,11 +1025,16 @@ func (m *MTProto) Upload(ctx context.Context, chatID int64, u Upload) (MessageRe
 		}
 	}
 
+	randomID, err := crypto.RandInt64(rand.Reader)
+	if err != nil {
+		return MessageRef{}, err
+	}
+
 	var doc *message.UploadedDocumentBuilder
 	switch u.Kind {
 	case KindPhoto:
 		photo := message.UploadedPhoto(file, html.String(nil, u.Caption))
-		upd, err := m.sender.To(peer).Media(ctx, photo)
+		upd, err := m.sender.To(peer).RandomID(randomID).Media(ctx, photo)
 		if err != nil {
 			return MessageRef{}, m.mapError(err)
 		}
@@ -1059,7 +1067,7 @@ func (m *MTProto) Upload(ctx context.Context, chatID int64, u Upload) (MessageRe
 		doc = doc.Thumb(thumbFile)
 	}
 
-	upd, err := m.sender.To(peer).Media(ctx, doc)
+	upd, err := m.sender.To(peer).RandomID(randomID).Media(ctx, doc)
 	if err != nil {
 		return MessageRef{}, m.mapError(err)
 	}
@@ -1134,13 +1142,23 @@ func (m *MTProto) downloadThreads() int {
 	return m.cfg.DownloadThreads
 }
 
+func (m *MTProto) guardedDownloaderClient(base *tg.Client) downloader.Client {
+	if m.client == nil {
+		return base
+	}
+	if m.guard != nil {
+		return downloader.WithCDNProvider(base, guardedCDNProvider{client: m.client, guard: m.guard})
+	}
+	return downloader.WithCDNProvider(base, m.client.CDNProvider())
+}
+
 func (m *MTProto) newDownloadBuilder(ctx context.Context, loc tg.InputFileLocationClass, dcID int, name string) (*downloader.Builder, error) {
 	threads := m.downloadThreads()
 	if m.client != nil {
 		if dcID > 0 {
 			inv, err := m.client.FileDC(ctx, dcID)
 			if err == nil {
-				b := m.client.DownloadVia(inv, loc).WithThreads(threads)
+				b := m.client.Downloader().Download(m.guardedDownloaderClient(tg.NewClient(inv)), loc).WithThreads(threads)
 				if sched := m.client.DownloadScheduler(dcID); sched != nil {
 					b = b.WithScheduler(sched)
 				}
@@ -1152,10 +1170,16 @@ func (m *MTProto) newDownloadBuilder(ctx context.Context, loc tg.InputFileLocati
 			slog.Warn("telegram file DC pool unavailable, falling back to default download",
 				"dc", dcID,
 				"file", name,
-				"err", err,
+				"err", errString(err),
 			)
 		}
-		return m.client.Download(loc).WithThreads(threads), nil
+		b := m.client.Downloader().Download(m.guardedDownloaderClient(m.rawAPI), loc).WithThreads(threads)
+		if dcID > 0 {
+			if sched := m.client.DownloadScheduler(dcID); sched != nil {
+				b = b.WithScheduler(sched)
+			}
+		}
+		return b, nil
 	}
 	if m.rawAPI == nil {
 		return nil, errors.New("telegram client not initialized")

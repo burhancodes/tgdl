@@ -89,29 +89,30 @@ func TestOwnerResolution(t *testing.T) {
 	})
 }
 
-func TestUploadPoolSizeConfig(t *testing.T) {
+func TestUploadThreadsConfig(t *testing.T) {
 	cases := []struct {
 		name string
 		val  string
 		want int
 	}{
-		{name: "default", val: "", want: 12},
+		{name: "default", val: "", want: 4},
+		{name: "valid_1", val: "1", want: 1},
 		{name: "valid_8", val: "8", want: 8},
 		{name: "valid_16", val: "16", want: 16},
-		{name: "clamp_zero", val: "0", want: 12},
-		{name: "clamp_negative", val: "-5", want: 12},
-		{name: "clamp_high", val: "64", want: 32},
+		{name: "clamp_zero", val: "0", want: 4},
+		{name: "clamp_negative", val: "-5", want: 4},
+		{name: "clamp_high", val: "64", want: 16},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("TG_UPLOAD_POOL_SIZE", tc.val)
+			t.Setenv("TG_UPLOAD_THREADS", tc.val)
 			cfg, err := Load()
 			if err != nil {
 				t.Fatalf("Load: %v", err)
 			}
-			if cfg.TGUploadPoolSize != tc.want {
-				t.Fatalf("TGUploadPoolSize = %d; want %d", cfg.TGUploadPoolSize, tc.want)
+			if cfg.TGUploadThreads != tc.want {
+				t.Fatalf("TGUploadThreads = %d; want %d", cfg.TGUploadThreads, tc.want)
 			}
 		})
 	}
@@ -123,12 +124,12 @@ func TestDownloadThreadsConfig(t *testing.T) {
 		val  string
 		want int
 	}{
-		{name: "default", val: "", want: 8},
+		{name: "default", val: "", want: 4},
 		{name: "valid_1", val: "1", want: 1},
 		{name: "valid_12", val: "12", want: 12},
 		{name: "valid_16", val: "16", want: 16},
-		{name: "clamp_zero", val: "0", want: 8},
-		{name: "clamp_negative", val: "-2", want: 8},
+		{name: "clamp_zero", val: "0", want: 4},
+		{name: "clamp_negative", val: "-2", want: 4},
 		{name: "clamp_high", val: "32", want: 16},
 	}
 	for _, tc := range cases {
@@ -140,6 +141,44 @@ func TestDownloadThreadsConfig(t *testing.T) {
 			}
 			if cfg.TGDownloadThreads != tc.want {
 				t.Fatalf("TGDownloadThreads = %d; want %d", cfg.TGDownloadThreads, tc.want)
+			}
+		})
+	}
+}
+
+func TestMaxInFlightChunksConfig(t *testing.T) {
+	cases := []struct {
+		name string
+		val  string
+		want int
+	}{
+		{name: "default", val: "", want: 6},
+		{name: "valid_1", val: "1", want: 1},
+		{name: "valid_12", val: "12", want: 12},
+		{name: "valid_32", val: "32", want: 32},
+		{name: "clamp_zero", val: "0", want: 6},
+		{name: "clamp_negative", val: "-3", want: 6},
+		{name: "clamp_high", val: "99", want: 32},
+	}
+	for _, tc := range cases {
+		t.Run("upload_"+tc.name, func(t *testing.T) {
+			t.Setenv("TG_MAX_INFLIGHT_UPLOAD_CHUNKS", tc.val)
+			cfg, err := Load()
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if cfg.TGMaxInFlightUploadChunks != tc.want {
+				t.Fatalf("TGMaxInFlightUploadChunks = %d; want %d", cfg.TGMaxInFlightUploadChunks, tc.want)
+			}
+		})
+		t.Run("download_"+tc.name, func(t *testing.T) {
+			t.Setenv("TG_MAX_INFLIGHT_DOWNLOAD_CHUNKS", tc.val)
+			cfg, err := Load()
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if cfg.TGMaxInFlightDownloadChunks != tc.want {
+				t.Fatalf("TGMaxInFlightDownloadChunks = %d; want %d", cfg.TGMaxInFlightDownloadChunks, tc.want)
 			}
 		})
 	}

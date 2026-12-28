@@ -594,3 +594,64 @@ func TestTGUploader_AlbumServerErrorRetriesAndAmbiguousStops(t *testing.T) {
 		}
 	})
 }
+
+func TestTGUploader_ExhaustedFloodNeverRestartsUpload(t *testing.T) {
+	tempDir := t.TempDir()
+	filePath := filepath.Join(tempDir, "sample.txt")
+	if err := os.WriteFile(filePath, []byte("content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var attempts atomic.Int32
+	mock := &mockTGClient{
+		uploadFunc: func(ctx context.Context, chatID int64, u tg.Upload) (tg.MessageRef, error) {
+			attempts.Add(1)
+			return tg.MessageRef{}, &tg.FloodError{Seconds: 90, Exhausted: true}
+		},
+	}
+
+	lim := pacing.NewTelegramLimiter()
+	lim.SetGaps(0, 0)
+	up := newTGUploader(mock, lim, 100*1024*1024)
+
+	_, err := up.Upload(context.Background(), 123, filePath, false, nil)
+	if !tg.IsFloodExhausted(err) {
+		t.Fatalf("expected exhausted FloodError, got %v", err)
+	}
+	if attempts.Load() != 1 {
+		t.Fatalf("expected exactly 1 attempt on exhausted FloodError, got %d", attempts.Load())
+	}
+}
+
+func TestTGUploader_AlbumExhaustedFloodNeverRestartsOrFallsBack(t *testing.T) {
+	tempDir := t.TempDir()
+	f1 := filepath.Join(tempDir, "01.jpg")
+	f2 := filepath.Join(tempDir, "02.jpg")
+	_ = os.WriteFile(f1, []byte("a"), 0o600)
+	_ = os.WriteFile(f2, []byte("b"), 0o600)
+
+	var groupCalls atomic.Int32
+	var singleCalls atomic.Int32
+	mock := &mockTGClient{
+		uploadGroupFunc: func(ctx context.Context, chatID int64, items []tg.GroupItem) ([]tg.MessageRef, error) {
+			groupCalls.Add(1)
+			return nil, &tg.FloodError{Seconds: 120, Exhausted: true}
+		},
+		uploadFunc: func(ctx context.Context, chatID int64, u tg.Upload) (tg.MessageRef, error) {
+			singleCalls.Add(1)
+			return tg.MessageRef{ChatID: chatID, ID: 3}, nil
+		},
+	}
+
+	lim := pacing.NewTelegramLimiter()
+	lim.SetGaps(0, 0)
+	up := newTGUploader(mock, lim, 100*1024*1024)
+
+	_, err := up.UploadGroup(context.Background(), 123, []string{f1, f2}, false, nil)
+	if !tg.IsFloodExhausted(err) {
+		t.Fatalf("expected exhausted FloodError, got %v", err)
+	}
+	if groupCalls.Load() != 1 || singleCalls.Load() != 0 {
+		t.Fatalf("expected 1 group call and 0 single calls, got %d / %d", groupCalls.Load(), singleCalls.Load())
+	}
+}

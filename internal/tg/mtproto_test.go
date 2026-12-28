@@ -232,6 +232,7 @@ func TestMapError(t *testing.T) {
 		name        string
 		in          error
 		wantFlood   int
+		wantPremium bool
 		wantBadReq  string
 		wantServer  *ServerError
 		wantSameErr bool
@@ -245,6 +246,18 @@ func TestMapError(t *testing.T) {
 			name:      "flood_wait_5",
 			in:        &tgerr.Error{Code: 420, Message: "FLOOD_WAIT_5"},
 			wantFlood: 5,
+		},
+		{
+			name:        "flood_premium_wait_raw_struct",
+			in:          &tgerr.Error{Code: 420, Message: "FLOOD_PREMIUM_WAIT_12"},
+			wantFlood:   12,
+			wantPremium: true,
+		},
+		{
+			name:        "flood_premium_wait_parsed",
+			in:          tgerr.New(420, "FLOOD_PREMIUM_WAIT_8"),
+			wantFlood:   8,
+			wantPremium: true,
 		},
 		{
 			name:       "rpc_call_fail_500",
@@ -323,9 +336,9 @@ func TestMapError(t *testing.T) {
 				return
 			}
 			if tc.wantFlood > 0 {
-				secs, ok := IsFlood(got)
-				if !ok || secs != tc.wantFlood {
-					t.Fatalf("expected flood wait %d, got secs=%d ok=%v err=%v", tc.wantFlood, secs, ok, got)
+				var fe *FloodError
+				if !errors.As(got, &fe) || fe.Seconds != tc.wantFlood || fe.Premium != tc.wantPremium {
+					t.Fatalf("expected FloodError{Seconds:%d, Premium:%v}, got %T (%v)", tc.wantFlood, tc.wantPremium, got, got)
 				}
 				if _, isSrv := IsServerError(got); isSrv {
 					t.Fatalf("flood error should not be ServerError")
@@ -458,32 +471,49 @@ func TestParseHTMLTrailingNewlineInBlockquote(t *testing.T) {
 
 func TestNewMTProtoConfigAndUploader(t *testing.T) {
 	mDefault := NewMTProto(MTProtoConfig{APIID: 1, APIHash: "hash", BotToken: "1:tok"}, nil)
-	if mDefault.cfg.UploadPoolSize != defaultUploadPoolSize {
-		t.Fatalf("default UploadPoolSize = %d; want %d", mDefault.cfg.UploadPoolSize, defaultUploadPoolSize)
+	if mDefault.cfg.UploadThreads != defaultUploadThreads {
+		t.Fatalf("default UploadThreads = %d; want %d", mDefault.cfg.UploadThreads, defaultUploadThreads)
 	}
 	if mDefault.cfg.DownloadThreads != defaultDownloadThreads {
 		t.Fatalf("default DownloadThreads = %d; want %d", mDefault.cfg.DownloadThreads, defaultDownloadThreads)
 	}
+	if mDefault.cfg.MaxInFlightUploadChunks != defaultMaxInFlightUploadChunks {
+		t.Fatalf("default MaxInFlightUploadChunks = %d; want %d", mDefault.cfg.MaxInFlightUploadChunks, defaultMaxInFlightUploadChunks)
+	}
+	if mDefault.cfg.MaxInFlightDownloadChunks != defaultMaxInFlightDownloadChunks {
+		t.Fatalf("default MaxInFlightDownloadChunks = %d; want %d", mDefault.cfg.MaxInFlightDownloadChunks, defaultMaxInFlightDownloadChunks)
+	}
 	if mDefault.cfg.NoUpdates {
 		t.Fatal("expected NoUpdates to default to false")
+	}
+	if mDefault.guard == nil {
+		t.Fatal("expected non-nil rpcGuard")
 	}
 	if mDefault.newUploader() == nil {
 		t.Fatal("expected non-nil uploader")
 	}
 
 	mCustom := NewMTProto(MTProtoConfig{
-		APIID:           1,
-		APIHash:         "hash",
-		BotToken:        "1:tok",
-		UploadPoolSize:  16,
-		DownloadThreads: 12,
-		NoUpdates:       true,
+		APIID:                     1,
+		APIHash:                   "hash",
+		BotToken:                  "1:tok",
+		UploadThreads:             8,
+		DownloadThreads:           12,
+		MaxInFlightUploadChunks:   10,
+		MaxInFlightDownloadChunks: 14,
+		NoUpdates:                 true,
 	}, nil)
-	if mCustom.cfg.UploadPoolSize != 16 {
-		t.Fatalf("custom UploadPoolSize = %d; want 16", mCustom.cfg.UploadPoolSize)
+	if mCustom.cfg.UploadThreads != 8 {
+		t.Fatalf("custom UploadThreads = %d; want 8", mCustom.cfg.UploadThreads)
 	}
 	if mCustom.cfg.DownloadThreads != 12 {
 		t.Fatalf("custom DownloadThreads = %d; want 12", mCustom.cfg.DownloadThreads)
+	}
+	if mCustom.cfg.MaxInFlightUploadChunks != 10 {
+		t.Fatalf("custom MaxInFlightUploadChunks = %d; want 10", mCustom.cfg.MaxInFlightUploadChunks)
+	}
+	if mCustom.cfg.MaxInFlightDownloadChunks != 14 {
+		t.Fatalf("custom MaxInFlightDownloadChunks = %d; want 14", mCustom.cfg.MaxInFlightDownloadChunks)
 	}
 	if !mCustom.cfg.NoUpdates {
 		t.Fatal("expected NoUpdates to be true")
@@ -495,43 +525,65 @@ func TestNewMTProtoConfigAndUploader(t *testing.T) {
 
 func TestNewMTProtoDownloadOptionsAndSchedulerWiring(t *testing.T) {
 	clamped := normalizeMTProtoConfig(MTProtoConfig{
-		UploadPoolSize:  99,
-		DownloadThreads: 99,
+		UploadThreads:             99,
+		DownloadThreads:           99,
+		MaxInFlightUploadChunks:   99,
+		MaxInFlightDownloadChunks: 99,
+		UploadChunkRate:           -1,
+		DownloadChunkRate:         -1,
 	})
-	if clamped.UploadPoolSize != maxUploadPoolSize {
-		t.Fatalf("clamped UploadPoolSize = %d; want %d", clamped.UploadPoolSize, maxUploadPoolSize)
+	if clamped.UploadThreads != maxUploadThreads {
+		t.Fatalf("clamped UploadThreads = %d; want %d", clamped.UploadThreads, maxUploadThreads)
 	}
 	if clamped.DownloadThreads != maxDownloadThreads {
 		t.Fatalf("clamped DownloadThreads = %d; want %d", clamped.DownloadThreads, maxDownloadThreads)
 	}
+	if clamped.MaxInFlightUploadChunks != maxInFlightChunks {
+		t.Fatalf("clamped MaxInFlightUploadChunks = %d; want %d", clamped.MaxInFlightUploadChunks, maxInFlightChunks)
+	}
+	if clamped.MaxInFlightDownloadChunks != maxInFlightChunks {
+		t.Fatalf("clamped MaxInFlightDownloadChunks = %d; want %d", clamped.MaxInFlightDownloadChunks, maxInFlightChunks)
+	}
+	if clamped.UploadChunkRate != 0 || clamped.DownloadChunkRate != 0 {
+		t.Fatalf("expected negative rates clamped to 0, got %v / %v", clamped.UploadChunkRate, clamped.DownloadChunkRate)
+	}
 
 	cfg := normalizeMTProtoConfig(MTProtoConfig{
-		APIID:           1,
-		APIHash:         "hash",
-		BotToken:        "1:tok",
-		UploadPoolSize:  10,
-		DownloadThreads: 12,
-		NoUpdates:       true,
+		APIID:                     1,
+		APIHash:                   "hash",
+		BotToken:                  "1:tok",
+		UploadThreads:             6,
+		DownloadThreads:           12,
+		MaxInFlightUploadChunks:   8,
+		MaxInFlightDownloadChunks: 10,
+		NoUpdates:                 true,
 	})
 	dispatcher := tg.NewUpdateDispatcher()
-	opts := buildTelegramOptions(cfg, &dispatcher)
+	guard := newRPCGuard(rpcGuardOptions{
+		maxInFlightUpload:   cfg.MaxInFlightUploadChunks,
+		maxInFlightDownload: cfg.MaxInFlightDownloadChunks,
+	})
+	opts := buildTelegramOptions(cfg, &dispatcher, guard)
 	if opts.FileDCRegularOnly {
 		t.Fatal("expected FileDCRegularOnly to be false")
 	}
 	if !opts.AllowCDN {
 		t.Fatal("expected AllowCDN to be true")
 	}
-	if opts.UploadPoolSize != 10 {
-		t.Fatalf("UploadPoolSize = %d; want 10", opts.UploadPoolSize)
+	if opts.UploadPoolSize != uploadPoolSize {
+		t.Fatalf("UploadPoolSize = %d; want %d", opts.UploadPoolSize, uploadPoolSize)
 	}
-	if opts.FilePoolSize != defaultFilePoolSize {
-		t.Fatalf("FilePoolSize = %d; want %d", opts.FilePoolSize, defaultFilePoolSize)
+	if opts.FilePoolSize != filePoolSize {
+		t.Fatalf("FilePoolSize = %d; want %d", opts.FilePoolSize, filePoolSize)
+	}
+	if len(opts.Middlewares) != 1 {
+		t.Fatalf("Middlewares len = %d; want 1", len(opts.Middlewares))
 	}
 	if opts.DownloadScheduler == nil {
 		t.Fatal("expected DownloadScheduler to be configured")
 	}
-	if opts.DownloadScheduler.Start != downloadSchedulerStart || opts.DownloadScheduler.Max != downloadSchedulerMax {
-		t.Fatalf("DownloadScheduler = %+v; want Start=%d Max=%d", opts.DownloadScheduler, downloadSchedulerStart, downloadSchedulerMax)
+	if opts.DownloadScheduler.Start != downloadSchedulerStart || opts.DownloadScheduler.Max != cfg.MaxInFlightDownloadChunks {
+		t.Fatalf("DownloadScheduler = %+v; want Start=%d Max=%d", opts.DownloadScheduler, downloadSchedulerStart, cfg.MaxInFlightDownloadChunks)
 	}
 
 	m := NewMTProto(cfg, nil)
@@ -641,31 +693,53 @@ func TestTransportFloodAndFloodWaitLogging(t *testing.T) {
 	}
 
 	buf.Reset()
-	mw := floodLogMiddleware()
-	invFlood := mw.Handle(stubInvoker{err: &codec.ProtocolErr{Code: codec.CodeTransportFlood}})
+	clk := newFakeClock()
+	guard := newRPCGuard(rpcGuardOptions{
+		maxInFlightUpload:   2,
+		maxInFlightDownload: 2,
+		maxConsecutive:      5,
+		maxWait:             60 * time.Second,
+		margin:              time.Second,
+		nowFn:               clk.Now,
+		sleepFn:             clk.Sleep,
+	})
+	invFlood := guard.Wrap(stubInvoker{err: &codec.ProtocolErr{Code: codec.CodeTransportFlood}})
 	_ = invFlood.Invoke(context.Background(), &tg.UploadSaveBigFilePartRequest{}, nil)
 	if !strings.Contains(buf.String(), "transport flood (-429)") || !strings.Contains(buf.String(), "method=upload.saveBigFilePart") {
 		t.Fatalf("expected transport flood middleware log with method=upload.saveBigFilePart, got %q", buf.String())
 	}
 
 	buf.Reset()
-	invWait := mw.Handle(stubInvoker{err: &tgerr.Error{Code: 420, Message: "FLOOD_WAIT_17"}})
+	var waitOnce atomic.Bool
+	invWait := guard.Wrap(funcInvoker(func(_ context.Context, _ bin.Encoder, _ bin.Decoder) error {
+		if waitOnce.CompareAndSwap(false, true) {
+			return &tgerr.Error{Code: 420, Message: "FLOOD_WAIT_17"}
+		}
+		return nil
+	}))
 	_ = invWait.Invoke(context.Background(), &tg.UploadGetFileRequest{}, nil)
-	if !strings.Contains(buf.String(), "flood wait") || !strings.Contains(buf.String(), "retry_after_s=17") || !strings.Contains(buf.String(), "method=upload.getFile") {
-		t.Fatalf("expected flood wait middleware log with retry_after_s=17 and method=upload.getFile, got %q", buf.String())
+	if !strings.Contains(buf.String(), "flood wait burst") || !strings.Contains(buf.String(), "retry_after_s=17") || !strings.Contains(buf.String(), "method=upload.getFile") {
+		t.Fatalf("expected flood wait burst log with retry_after_s=17 and method=upload.getFile, got %q", buf.String())
 	}
 
 	buf.Reset()
-	invMig := mw.Handle(stubInvoker{err: tgerr.New(303, "FILE_MIGRATE_4")})
+	invMig := guard.Wrap(stubInvoker{err: tgerr.New(303, "FILE_MIGRATE_4")})
 	_ = invMig.Invoke(context.Background(), &tg.UploadGetFileRequest{}, nil)
 	if !strings.Contains(buf.String(), "file migrate") || !strings.Contains(buf.String(), "target_dc=4") || !strings.Contains(buf.String(), "method=upload.getFile") {
 		t.Fatalf("expected file migrate middleware log with target_dc=4 and method=upload.getFile, got %q", buf.String())
 	}
 
 	buf.Reset()
-	_ = invWait.Invoke(context.Background(), nil, nil)
+	var unknownOnce atomic.Bool
+	invUnknown := guard.Wrap(funcInvoker(func(_ context.Context, _ bin.Encoder, _ bin.Decoder) error {
+		if unknownOnce.CompareAndSwap(false, true) {
+			return &tgerr.Error{Code: 420, Message: "FLOOD_WAIT_17"}
+		}
+		return nil
+	}))
+	_ = invUnknown.Invoke(context.Background(), nil, nil)
 	if !strings.Contains(buf.String(), "method=unknown") {
-		t.Fatalf("expected flood wait middleware log with method=unknown, got %q", buf.String())
+		t.Fatalf("expected flood wait burst log with method=unknown, got %q", buf.String())
 	}
 }
 
@@ -907,7 +981,7 @@ func TestPooledUploaderFromPathStreams512KiBParts(t *testing.T) {
 	rpc := &recordingUploaderRPC{}
 	up := uploader.NewUploader(rpc).
 		WithPartSize(uploadPartSize).
-		WithThreads(defaultUploadPoolSize).
+		WithThreads(defaultUploadThreads).
 		WithProgress(tr)
 
 	if _, err := up.FromPath(context.Background(), tmp); err != nil {
@@ -1052,7 +1126,7 @@ func TestParallelDownloaderToPathStreams512KiBParts(t *testing.T) {
 		gate:      make(chan struct{}),
 	}
 	tr := newDownloadProgressTracker("parallel.bin", 2, fileSize, nil)
-	sched := downloader.NewScheduler(downloader.SchedulerOptions{Start: downloadSchedulerStart, Max: downloadSchedulerMax})
+	sched := downloader.NewScheduler(downloader.SchedulerOptions{Start: downloadSchedulerStart, Max: defaultMaxInFlightDownloadChunks})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

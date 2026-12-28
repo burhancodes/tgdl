@@ -85,8 +85,10 @@ Configure access control and security policies in `.env`:
 - `TG_ALBUM_MAX_BYTES`: Maximum combined size of a batch to send as an album (default `67108864` = 64 MiB). Batches exceeding this threshold are split or sent individually.
 - `TG_UPLOAD_DELAY_MIN` / `TG_UPLOAD_DELAY_MAX`: Random delay range between individual file uploads.
 - `TG_BATCH_SIZE`: Number of files uploaded before triggering `TG_BATCH_COOLDOWN_S`.
-- `TG_UPLOAD_POOL_SIZE`: Dedicated MTProto upload connection pool size to the home DC (default `12`; benchmark values such as `8`–`16`, restart required).
-- `TG_DOWNLOAD_THREADS`: Concurrent chunk download workers per MTProto file transfer (default `8`, clamped `1`–`16`, restart required).
+- `TG_UPLOAD_THREADS`: Concurrent chunk upload workers per MTProto file transfer (default `4`, clamped `1`–`16`, restart required). Replaces `TG_UPLOAD_POOL_SIZE`.
+- `TG_DOWNLOAD_THREADS`: Concurrent chunk download workers per MTProto file transfer (default `4`, clamped `1`–`16`, restart required).
+- `TG_MAX_INFLIGHT_UPLOAD_CHUNKS`: Global cap on concurrent MTProto upload chunk requests across all jobs (default `6`, clamped `1`–`32`, restart required).
+- `TG_MAX_INFLIGHT_DOWNLOAD_CHUNKS`: Global cap on concurrent MTProto download chunk requests across all jobs (default `6`, clamped `1`–`32`, restart required).
 - `PIN_STATUS_MESSAGE`: Automatically pin active job status cards in chat, and unpin upon completion/failure/cancellation (default `true`).
 
 ---
@@ -114,7 +116,7 @@ Configure access control and security policies in `.env`:
 ## MTProto Standalone Transport
 
 tgdl connects directly to Telegram DCs using native MTProto (`gotd/td`).
-Uploads stream 512 KiB chunks directly from disk across `client.Uploader()`'s dedicated home-DC media-only connection pool (`TG_UPLOAD_POOL_SIZE`, default `12`) with zero whole-file memory accumulation. Downloads stream 512 KiB chunks in parallel (`TG_DOWNLOAD_THREADS`, default `8`) across pooled per-DC media-only connections (`FilePoolSize: 4`) with adaptive per-DC scheduling (`Start: 4`, `Max: 16`) and CDN redirect support directly to disk. No external Bot API container is required.
+Uploads stream 512 KiB chunks directly from disk across `client.Uploader()`'s shared home-DC media-only connection pool (fixed size `8`, `TG_UPLOAD_THREADS` default `4`, global cap `TG_MAX_INFLIGHT_UPLOAD_CHUNKS` default `6`) with zero whole-file memory accumulation. Downloads stream 512 KiB chunks in parallel (`TG_DOWNLOAD_THREADS` default `4`, global cap `TG_MAX_INFLIGHT_DOWNLOAD_CHUNKS` default `6`) across shared per-DC media-only pools (fixed size `2`, up to `4` requests/conn) with adaptive per-DC scheduling (`Start: 4`, `Max: TG_MAX_INFLIGHT_DOWNLOAD_CHUNKS`) and CDN redirect support directly to disk. Every primary, upload, file-DC, and CDN request passes through one shared `rpcGuard` middleware chain handling coordinated `FLOOD_WAIT`/`FLOOD_PREMIUM_WAIT` cooldowns, burst summary logging, global in-flight caps, and bounded per-part upload retries on timeout/5xx. The optional per-kind rate limiter stays disabled by default (`0`). No external Bot API container is required.
 
 ---
 
